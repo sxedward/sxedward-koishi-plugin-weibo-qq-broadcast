@@ -126,6 +126,18 @@ Cookie 状态判断使用 `https://m.weibo.cn/api/config`，以 `data.login === 
 | `auto` | 先试 PC 接口，失败时自动回退到旧移动端接口。 |
 | `mobile` | 仅用旧移动端接口，不需要登录，但看不到粉丝可见微博和长文全文。 |
 
+## 插件设置页
+
+在 Koishi 控制台的插件配置页里，设置项按以下分组展示：
+
+- **微博 Cookie 登录**：页面顶部的登录卡片，扫码登录 / 短信登录、Cookie 状态与账号信息都在这里（需安装 `koishi-plugin-puppeteer`）。
+- **订阅与轮询**：默认展开，包含订阅列表和轮询间隔。
+- **推送内容**：默认折叠，链接、图片、截图、@全体成员等。
+- **Cookie 与失效通知**：默认折叠，手动 Cookie、检查间隔、通知目标等。
+- **高级设置**：默认折叠，平台、机器人 ID、抓取接口、长文展开、调试日志。
+
+分组只改变展示方式，不改动配置结构，已有配置无需迁移。订阅项里的 `platform` / `selfId` / `showLink` / `sendImages` / `maxImages` / `mentionAll` / `screenshot` 是可选的覆盖项：**留空即使用全局设置**（旧版本即使留空也会被订阅项默认值盖住，导致全局设置不生效，本版本已修正）。
+
 ## 配置示例
 
 ```yaml
@@ -166,28 +178,46 @@ plugins:
 
 ## 配置项说明
 
+*订阅与轮询*
+
+| 配置项 | 说明 |
+| --- | --- |
+| `subscriptions` | 订阅列表。必填项 `uid`、`channels`；可选 `name`、`keywords`、`blockwords`、`skipForward`，以及覆盖全局的 `platform` / `selfId` / `showLink` / `sendImages` / `maxImages` / `mentionAll` / `screenshot`（留空即用全局值）。 |
+| `updateInterval` | 轮询间隔，单位分钟，范围 1 到 1440，默认 5。 |
+
+*推送内容*
+
+| 配置项 | 说明 |
+| --- | --- |
+| `pushOnFirstPoll` | 首次运行或新增订阅时是否推送当前最新微博。默认关闭。 |
+| `showLink` | 是否在文本末尾附上 `m.weibo.cn` 原微博链接。 |
+| `sendImages` | 是否下载并发送图片。 |
+| `maxImages` | 每条微博最多发送几张图片，范围 0 到 9，默认 4。 |
+| `mentionAll` | 是否 @全体成员。仅 `qqguild` 会生成真正的 @；`qq` 官方群会降级为纯文本提示。 |
+| `screenshot` | 播报时是否附加微博网页截图，默认关闭；需 Puppeteer。 |
+| `screenshotWidth` | 网页截图宽度（像素），默认 720，高度自适应。 |
+
+*Cookie 与失效通知*
+
 | 配置项 | 说明 |
 | --- | --- |
 | `cookie` | 手动 Cookie，可选。留空则使用控制台扫码登录保存的 Cookie；填写后手动 Cookie 优先。 |
-| `platform` | 默认平台，`qq` 或 `qqguild`。 |
-| `selfId` | 默认机器人 ID。留空则自动选择该平台下第一个在线 Bot。 |
-| `updateInterval` | 轮询间隔，单位分钟，范围 1 到 1440。 |
-| `apiMode` | 抓取接口：`pc`（默认，支持粉丝可见/超话长文，需登录）、`auto`（PC 失败回退移动端）、`mobile`（旧移动端接口）。 |
-| `expandLongText` | 是否自动展开长微博全文，默认开启。 |
-| `screenshot` | 播报时是否附加微博网页截图，默认关闭；需 Puppeteer。 |
-| `screenshotWidth` | 网页截图宽度（像素），默认 720，高度自适应。 |
-| `cookieCheckInterval` | Cookie 有效性检查间隔，单位分钟。 |
+| `cookieCheckInterval` | Cookie 有效性检查间隔，单位分钟，默认 30。 |
 | `expiryNotify` | Cookie 失效时是否发送通知。 |
 | `expiryNotifyChannels` | 失效通知目标。留空则通知所有订阅的群/频道。 |
 | `adminUsers` | 额外私聊通知的用户 ID / openid 列表。 |
 | `expiryNoticeText` | 自定义失效通知文本。 |
-| `expiryNotifyCooldown` | Cookie 持续失效时重复提醒的最小间隔，单位分钟。 |
-| `pushOnFirstPoll` | 首次运行或新增订阅时是否推送当前最新微博。默认关闭。 |
-| `showLink` | 是否在文本末尾附上 `m.weibo.cn` 原微博链接。 |
-| `sendImages` | 是否下载并发送图片。 |
-| `maxImages` | 每条微博最多发送几张图片，范围 0 到 9。 |
-| `mentionAll` | 是否 @全体成员。仅 `qqguild` 会生成真正的 @；`qq` 官方群会降级为纯文本提示。 |
-| `subscriptions` | 订阅列表。每项包含 `uid`、`channels`、`platform`、`selfId`、关键词、屏蔽词等。 |
+| `expiryNotifyCooldown` | Cookie 持续失效时重复提醒的最小间隔，单位分钟，默认 720。 |
+
+*高级设置*
+
+| 配置项 | 说明 |
+| --- | --- |
+| `platform` | 默认平台，`qq` 或 `qqguild`。 |
+| `selfId` | 默认机器人 ID。留空则自动选择该平台下第一个在线 Bot。 |
+| `apiMode` | 抓取接口：`pc`（默认，支持粉丝可见/超话长文，需登录）、`auto`（PC 失败回退移动端）、`mobile`（旧移动端接口）。 |
+| `expandLongText` | 是否自动展开长微博全文，默认开启。 |
+| `debug` | 是否输出详细调试日志。 |
 
 ## 指令
 
