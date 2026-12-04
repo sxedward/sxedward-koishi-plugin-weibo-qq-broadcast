@@ -42,159 +42,118 @@ module.exports.inject = {
 
 const LoginPanel = Schema.object({}).role(LOGIN_SCHEMA_ROLE).description('微博 Cookie 登录')
 
-const ConfigBody = Schema.object({
-  cookie: Schema.string()
-    .role('textarea')
+// 订阅项：覆盖全局的字段一律不设 default，未填写时回退到全局设置。
+// 旧配置里已保存的值仍然生效，因此完全向后兼容。
+const SubscriptionSchema = Schema.object({
+  uid: Schema.string()
+    .required()
+    .description('微博用户 UID，即 weibo.com/u/ 后面的数字。'),
+
+  name: Schema.string()
     .default('')
-    .description('手动 Cookie（可选）。留空则使用控制台扫码登录保存的 Cookie；填写后手动 Cookie 优先。'),
+    .description('备注名，仅用于日志和列表显示。'),
+
+  channels: Schema.array(Schema.string())
+    .role('table')
+    .description('接收推送的目标列表。qq 平台填 group_openid，qqguild 平台填频道 ID。'),
+
+  keywords: Schema.array(Schema.string())
+    .default([])
+    .description('关键词白名单。留空表示不按关键词过滤。'),
+
+  blockwords: Schema.array(Schema.string())
+    .default([])
+    .description('屏蔽词黑名单，命中则不推送。'),
+
+  skipForward: Schema.boolean()
+    .default(false)
+    .description('是否跳过转发微博。'),
 
   platform: Schema.union(['qq', 'qqguild'])
-    .default('qq')
-    .description('默认推送平台。qq = QQ 官方群机器人（填 group_openid）；qqguild = QQ 频道机器人（填频道 ID）。'),
+    .description('覆盖全局：该订阅使用的平台，留空则用全局设置。'),
 
   selfId: Schema.string()
-    .default('')
-    .description('默认机器人 ID。留空则自动选择该平台下第一个在线 Bot。'),
-
-  updateInterval: Schema.number()
-    .min(1)
-    .max(1440)
-    .default(5)
-    .description('轮询间隔，单位：分钟。'),
-
-  apiMode: Schema.union(['pc', 'mobile', 'auto'])
-    .default('pc')
-    .description('微博接口：pc = PC 网页 ajax 接口（推荐，需登录 Cookie，可播报粉丝可见微博与超话长文）；mobile = 旧移动端接口；auto = 先 PC 失败再回退移动端。'),
-
-  expandLongText: Schema.boolean()
-    .default(true)
-    .description('自动展开长微博全文（超话长文常见）。关闭则只播报时间线里的截断文本。'),
-
-  screenshot: Schema.boolean()
-    .default(false)
-    .description('播报时附加微博网页截图（需 koishi-plugin-puppeteer）。截图会渲染作者、正文、超话来源与图片。'),
-
-  screenshotWidth: Schema.number()
-    .min(400)
-    .max(1200)
-    .default(720)
-    .description('网页截图宽度（像素），高度按内容自适应。'),
-
-  cookieCheckInterval: Schema.number()
-    .min(1)
-    .max(1440)
-    .default(30)
-    .description('Cookie 有效性检查间隔，单位：分钟。'),
-
-  expiryNotify: Schema.boolean()
-    .default(true)
-    .description('Cookie 失效时是否发送通知。'),
-
-  expiryNotifyChannels: Schema.array(Schema.string())
-    .default([])
-    .description('Cookie 失效通知目标。留空则通知所有订阅的频道/群。'),
-
-  adminUsers: Schema.array(Schema.string())
-    .default([])
-    .description('Cookie 失效时额外私聊通知的用户 ID / openid 列表。'),
-
-  expiryNoticeText: Schema.string()
-    .role('textarea')
-    .default('')
-    .description('自定义失效通知文本。留空则使用内置文本。'),
-
-  expiryNotifyCooldown: Schema.number()
-    .min(1)
-    .max(10080)
-    .default(720)
-    .description('Cookie 持续失效时重复提醒的最小间隔，单位：分钟。'),
-
-  pushOnFirstPoll: Schema.boolean()
-    .default(false)
-    .description('首次运行或新增订阅时是否推送当前最新微博。默认只记录，不推送，避免刷屏。'),
+    .description('覆盖全局：该订阅使用的机器人 ID，留空则用全局设置或自动选择。'),
 
   showLink: Schema.boolean()
-    .default(true)
-    .description('是否在文本末尾附上原微博链接。'),
+    .description('覆盖全局：是否附带原微博链接。'),
 
   sendImages: Schema.boolean()
-    .default(true)
-    .description('是否下载并发送微博图片。'),
+    .description('覆盖全局：是否发送图片。'),
 
   maxImages: Schema.natural()
     .min(0)
     .max(9)
-    .default(4)
-    .description('单条微博最多发送几张图片。'),
+    .description('覆盖全局：最多发送几张图片。'),
 
   mentionAll: Schema.boolean()
-    .default(false)
+    .description('覆盖全局：是否 @全体成员。'),
+
+  screenshot: Schema.boolean()
+    .description('覆盖全局：该订阅播报时是否附加网页截图（需 Puppeteer）。'),
+}).description('订阅项')
+
+// 配置分组：数据结构保持扁平（intersect 会合并各分组字段），
+// 仅把次要选项折叠起来，减少设置页的默认视觉复杂度。已有配置完全兼容。
+const CoreGroup = Schema.object({
+  subscriptions: Schema.array(SubscriptionSchema).role('table').description('微博订阅列表'),
+  updateInterval: Schema.number().min(1).max(1440).default(5)
+    .description('轮询间隔，单位：分钟。'),
+}).description('订阅与轮询')
+
+const ContentGroup = Schema.object({
+  pushOnFirstPoll: Schema.boolean().default(false)
+    .description('首次运行或新增订阅时是否推送当前最新微博。默认只记录，不推送，避免刷屏。'),
+  showLink: Schema.boolean().default(true)
+    .description('是否在文本末尾附上原微博链接。'),
+  sendImages: Schema.boolean().default(true)
+    .description('是否下载并发送微博图片。'),
+  maxImages: Schema.natural().min(0).max(9).default(4)
+    .description('单条微博最多发送几张图片。'),
+  mentionAll: Schema.boolean().default(false)
     .description('是否 @全体成员。仅 qqguild 平台会真正 @；qq 官方群会降级为纯文本提示。'),
+  screenshot: Schema.boolean().default(false)
+    .description('播报时附加微博网页截图（需 koishi-plugin-puppeteer）。'),
+  screenshotWidth: Schema.number().min(400).max(1200).default(720)
+    .description('网页截图宽度（像素），高度按内容自适应。'),
+}).description('推送内容').collapse()
 
-  debug: Schema.boolean()
-    .default(false)
+const CookieGroup = Schema.object({
+  cookie: Schema.string().role('textarea').default('')
+    .description('手动 Cookie（可选）。留空则使用控制台扫码登录保存的 Cookie；填写后手动 Cookie 优先。'),
+  cookieCheckInterval: Schema.number().min(1).max(1440).default(30)
+    .description('Cookie 有效性检查间隔，单位：分钟。'),
+  expiryNotify: Schema.boolean().default(true)
+    .description('Cookie 失效时是否发送通知。'),
+  expiryNotifyChannels: Schema.array(Schema.string()).default([])
+    .description('Cookie 失效通知目标。留空则通知所有订阅的频道/群。'),
+  adminUsers: Schema.array(Schema.string()).default([])
+    .description('Cookie 失效时额外私聊通知的用户 ID / openid 列表。'),
+  expiryNoticeText: Schema.string().role('textarea').default('')
+    .description('自定义失效通知文本。留空则使用内置文本。'),
+  expiryNotifyCooldown: Schema.number().min(1).max(10080).default(720)
+    .description('Cookie 持续失效时重复提醒的最小间隔，单位：分钟。'),
+}).description('Cookie 与失效通知').collapse()
+
+const AdvancedGroup = Schema.object({
+  platform: Schema.union(['qq', 'qqguild']).default('qq')
+    .description('默认推送平台。qq = QQ 官方群机器人（填 group_openid）；qqguild = QQ 频道机器人（填频道 ID）。'),
+  selfId: Schema.string().default('')
+    .description('默认机器人 ID。留空则自动选择该平台下第一个在线 Bot。'),
+  apiMode: Schema.union(['pc', 'mobile', 'auto']).default('pc')
+    .description('微博接口：pc = PC 网页 ajax 接口（推荐，可播报粉丝可见微博与超话长文）；mobile = 旧移动端接口；auto = 先 PC 失败再回退移动端。'),
+  expandLongText: Schema.boolean().default(true)
+    .description('自动展开长微博全文（超话长文常见）。'),
+  debug: Schema.boolean().default(false)
     .description('是否输出详细调试日志。'),
-
-  subscriptions: Schema.array(Schema.object({
-    uid: Schema.string()
-      .required()
-      .description('微博用户 UID，即 weibo.com/u/ 后面的数字。'),
-
-    name: Schema.string()
-      .default('')
-      .description('备注名，仅用于日志和列表显示。'),
-
-    channels: Schema.array(Schema.string())
-      .role('table')
-      .description('接收推送的目标列表。qq 平台填 group_openid，qqguild 平台填频道 ID。'),
-
-    platform: Schema.union(['qq', 'qqguild'])
-      .default('qq')
-      .description('该订阅使用的平台，覆盖全局设置。'),
-
-    selfId: Schema.string()
-      .default('')
-      .description('该订阅使用的机器人 ID，留空则用全局设置或自动选择。'),
-
-    keywords: Schema.array(Schema.string())
-      .default([])
-      .description('关键词白名单。留空表示不按关键词过滤。'),
-
-    blockwords: Schema.array(Schema.string())
-      .default([])
-      .description('屏蔽词黑名单，命中则不推送。'),
-
-    skipForward: Schema.boolean()
-      .default(false)
-      .description('是否跳过转发微博。'),
-
-    showLink: Schema.boolean()
-      .default(true)
-      .description('覆盖全局：是否附带原微博链接。'),
-
-    sendImages: Schema.boolean()
-      .default(true)
-      .description('覆盖全局：是否发送图片。'),
-
-    maxImages: Schema.natural()
-      .min(0)
-      .max(9)
-      .default(4)
-      .description('覆盖全局：最多发送几张图片。'),
-
-    mentionAll: Schema.boolean()
-      .default(false)
-      .description('覆盖全局：是否 @全体成员。'),
-
-    screenshot: Schema.boolean()
-      .default(false)
-      .description('覆盖全局：该订阅播报时是否附加网页截图（需 Puppeteer）。'),
-  }).description('订阅项')).role('table').description('微博订阅列表'),
-}).description('播报设置')
+}).description('高级设置').collapse()
 
 module.exports.Config = Schema.intersect([
   LoginPanel,
-  ConfigBody,
+  CoreGroup,
+  ContentGroup,
+  CookieGroup,
+  AdvancedGroup,
 ]).description('微博播报（QQ 官方机器人）配置')
 
 function getCookie(config, state) {
@@ -1572,6 +1531,14 @@ module.exports.apply = (ctx, config) => {
 
   registerConsoleEntry()
   registerServerRoutes()
+
+  // 关键兜底：console / server 服务可能晚于插件 apply 才就绪。
+  // 仅靠 internal/service 在某些加载顺序下不会触发，导致前端入口与 API 路由未注册，
+  // 表现为插件设置页看不到扫码登录面板。这里在 ready 时再注册一次（幂等）。
+  ctx.on('ready', () => {
+    registerConsoleEntry()
+    registerServerRoutes()
+  })
 
   ctx.on('internal/service', (serviceName) => {
     if (serviceName === 'console') registerConsoleEntry()
