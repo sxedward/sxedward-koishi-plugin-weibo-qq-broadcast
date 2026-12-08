@@ -907,35 +907,58 @@ async function isLoggedIn(page) {
   }
 }
 
+// 新版微博登录页（passport.weibo.com -> h5.sinaimg.cn/m/login）是 Vue SPA：
+// - 桌面视口（Puppeteer 默认）下二维码组件直接渲染，无需点击任何 tab；
+// - 移动端才有一个「扫码登录」入口 span（内含 scan.png + 文字「扫码登录」）。
+// 旧版按「包含二维码文字的第一个元素」点击，会误点到外层容器甚至标题，反而破坏了页面。
+// 这里只在真正找到扫码入口时点击，并且用 elementHandle.click 而不是 DOM click()。
 async function clickQrTabIfNeeded(page) {
-  const clicked = await page.evaluate(() => {
-    const keywords = ['扫码', '二维码', 'Scan', 'QR']
-    const candidates = Array.from(document.querySelectorAll('button, a, div, span, li'))
-    for (const element of candidates) {
-      const text = element.innerText || ''
-      const className = String(element.className || '')
-      if (keywords.some((keyword) => text.includes(keyword)) || className.toLowerCase().includes('qr')) {
-        element.click()
-        return true
-      }
+  try {
+    const entries = await page.$$('span, a, button')
+    for (const entry of entries) {
+      const text = await entry.evaluate((el) => (el.innerText || el.textContent || '').trim()).catch(() => '')
+      if (text !== '扫码登录' && text !== '扫一扫登录') continue
+      const hasIcon = await entry.evaluate((el) => Boolean(el.querySelector('img[src*="scan.png"]'))).catch(() => false)
+      if (!hasIcon) continue
+      await entry.click().catch(() => {})
+      return true
     }
-    return false
-  })
-
-  if (clicked) return
-
-  const selectors = ['.qrcode', '.qr', '[class*="qr"]', '[class*="qrcode"]', '[data-role="qrcode"]']
-  for (const selector of selectors) {
-    const element = await page.$(selector)
-    if (!element) continue
-    try {
-      await element.click()
-      break
-    } catch {}
-  }
+  } catch {}
+  return false
 }
 
+// 新版二维码是一个 <img class="w-full h-full" src="data:image/png;base64,...">，
+// src 来自 /sso/v2/qrcode/image；不再有 canvas，class / alt / src 里也不含 qr 字样。
+// 识别策略（按优先级）：
+// 1. 页面内 JS 直接读 img.src 的 data:image（最干净，避免截到遮罩层 / 过期提示）；
+// 2. 按新版 DOM 特征定位（扫描二维码登录标题 + 固定尺寸容器 + 正方形 img）；
+// 3. 旧版选择器兜底，兼容尚未改版的登录页。
 async function getQrElement(page) {
+  // 1) 直接在页面里找新版二维码图片并打标记
+  const found = await page.evaluate(() => {
+    const texts = ['扫描二维码登录', '打开微博手机APP', '扫一扫', 'Scan QR Code']
+    const containers = Array.from(document.querySelectorAll('div, section, article, form, main'))
+    for (const container of containers) {
+      const inner = container.innerText || ''
+      if (!texts.some((text) => inner.includes(text))) continue
+      // 新版：容器内是 <img class="w-full h-full" src="data:image/...">
+      let target = container.querySelector('img[src^="data:image"]')
+      if (!target) target = container.querySelector('img, canvas, [class*="qrcode"], [class*="qr"]')
+      if (!target || target.tagName === 'svg') continue
+      const box = target.getBoundingClientRect()
+      if (box.width < 100 || box.height < 100) continue
+      target.setAttribute('data-weibo-qq-broadcast-qr', 'new')
+      return 'new'
+    }
+    return false
+  }).catch(() => false)
+
+  if (found) {
+    const marked = await page.$('[data-weibo-qq-broadcast-qr="new"]')
+    if (marked) return marked
+  }
+
+  // 2) 旧版选择器兜底
   const selectors = [
     'img[src*="qr"]',
     'img[src*="qrcode"]',
@@ -944,11 +967,9 @@ async function getQrElement(page) {
     '.qrcode img',
     '[class*="qr"] img',
     '[class*="qrcode"] img',
-    '[class*="qr"] canvas',
     'canvas',
     '.qrcode',
     '[class*="qrcode"]',
-    '[id*="qr"]',
     '[data-role="qrcode"]',
   ]
 
@@ -959,21 +980,7 @@ async function getQrElement(page) {
     if (box && box.width > 100 && box.height > 100) return element
   }
 
-  const found = await page.evaluate(() => {
-    const texts = ['扫描二维码登录', '打开微博手机APP', '扫一扫', 'Scan QR Code']
-    const containers = Array.from(document.querySelectorAll('div, section, article, form, main'))
-    for (const container of containers) {
-      if (!texts.some((text) => (container.innerText || '').includes(text))) continue
-      const target = container.querySelector('canvas, img, [class*="qr"], [class*="qrcode"]')
-      if (!target) continue
-      target.setAttribute('data-weibo-qq-broadcast-qr', 'true')
-      return true
-    }
-    return false
-  })
-
-  if (found) return await page.$('[data-weibo-qq-broadcast-qr="true"]')
-
+  // 3) 最后的几何兜底：页面里第一张接近正方形的中等以上图片
   for (const image of await page.$$('img, canvas')) {
     const box = await image.boundingBox()
     if (!box || box.width <= 100 || box.height <= 100) continue
@@ -984,7 +991,7 @@ async function getQrElement(page) {
   return null
 }
 
-async function captureQrFromPage(page, timeout = 1500) {
+async function captureQrFromPage(page, timeout = 1500, config = {}) {
   try {
     const start = Date.now()
     let element = null
@@ -994,14 +1001,24 @@ async function captureQrFromPage(page, timeout = 1500) {
       await wait(500)
     }
     if (!element) return { detected: false, dataUrl: null }
+
+    // 新版 img 的 src 本身就是接口返回的 base64 图片，直接拿比截图更可靠：
+    // 截图可能截到「已失效 / 请刷新」遮罩层，导致用户扫了一个已经过期的码。
+    const src = await element.evaluate((el) => el.getAttribute('src') || '').catch(() => '')
+    if (src && /^data:image\//i.test(src)) {
+      if (config.debug) logger.info('从微博登录页直接读取到二维码图片数据')
+      return { detected: true, dataUrl: src }
+    }
+
     const base64 = await element.screenshot({ encoding: 'base64' })
     return { detected: true, dataUrl: `data:image/png;base64,${String(base64)}` }
-  } catch {
+  } catch (error) {
+    if (config.debug) logger.warn(`提取二维码失败：${error.message}`)
     return { detected: false, dataUrl: null }
   }
 }
 
-async function loginWithQr(ctx, state, options = {}) {
+async function loginWithQr(ctx, config, state, options = {}) {
   if (!ctx.puppeteer?.page) throw new Error('未检测到可用的 Puppeteer 服务')
   if (!ctx.puppeteer.browser && typeof ctx.puppeteer.start === 'function') {
     await ctx.puppeteer.start()
@@ -1012,13 +1029,15 @@ async function loginWithQr(ctx, state, options = {}) {
     await options.onPageCreated?.(page)
     await page.goto(LOGIN_URL, { waitUntil: 'networkidle2', timeout: 120000 })
 
-    let qr = null
-    for (let i = 0; i < 3; i++) {
+    // 桌面视口下二维码组件会自动渲染；移动端布局才需要点「扫码登录」入口。
+    // 先尝试一次，避免对已渲染的页面做多余点击。
+    let qr = await captureQrFromPage(page, 3000, config)
+    for (let i = 0; i < 3 && !qr.detected; i++) {
+      if (options.shouldAbort?.()) return null
       if (await isLoggedIn(page)) break
       await clickQrTabIfNeeded(page)
-      await wait(1000)
-      qr = await captureQrFromPage(page, 5000)
-      if (qr.detected) break
+      await wait(1200)
+      qr = await captureQrFromPage(page, 5000, config)
     }
 
     if (await isLoggedIn(page)) {
@@ -1026,16 +1045,29 @@ async function loginWithQr(ctx, state, options = {}) {
       return { cookies, cookieString: buildCookieString(cookies) }
     }
 
-    if (!qr?.detected) qr = await captureQrFromPage(page, 15000)
-    if (!qr?.detected) throw new Error('未识别到微博二维码，登录页结构可能已变化')
+    if (!qr?.detected) qr = await captureQrFromPage(page, 15000, config)
+    if (!qr?.detected) {
+      if (config.debug) {
+        const hint = await page.evaluate(() => ({
+          url: location.href,
+          title: document.title,
+          text: (document.body?.innerText || '').slice(0, 400),
+        })).catch(() => ({}))
+        logger.warn(`未识别到二维码，页面诊断：${JSON.stringify(hint)}`)
+      }
+      throw new Error('未识别到微博二维码，登录页结构可能已变化（可开启 debug 查看页面诊断）')
+    }
 
     await options.onQrCaptured?.(qr.dataUrl)
 
     const start = Date.now()
     while (Date.now() - start < 180000) {
+      // 用户点了「刷新二维码」时要立即退出，避免旧页面一直占着 Puppeteer 会话
+      if (options.shouldAbort?.()) return null
       if (await isLoggedIn(page)) break
       await wait(2000)
     }
+    if (options.shouldAbort?.()) return null
     if (!(await isLoggedIn(page))) throw new Error('扫码登录超时')
 
     const cookies = await page.cookies()
@@ -1086,8 +1118,27 @@ function getLoginPanelState(ctx, config, state) {
   }
 }
 
+// 终止当前登录会话：关掉页面与轮询定时器。serial 由调用方递增，
+// 旧任务里所有 serial 检查因此失效，不会再覆盖新任务的状态。
+function cancelActiveLogin(state) {
+  if (state.qrPollingTimer) {
+    clearInterval(state.qrPollingTimer)
+    state.qrPollingTimer = null
+  }
+  state.qrCaptureTask = null
+  const page = state.activeLoginPage
+  state.activeLoginPage = null
+  if (page) page.close().catch(() => {})
+}
+
 async function startLogin(ctx, config, state, force = false) {
-  if (state.loginTask) return state.loginTask
+  // 普通点击沿用进行中的任务；「刷新二维码」则先彻底终止旧任务再重开。
+  if (state.loginTask && !force) return state.loginTask
+  if (state.loginTask && force) {
+    cancelActiveLogin(state)
+    state.qrImageDataUrl = null
+    state.lastQrUpdatedAt = null
+  }
 
   const serial = ++state.loginSerial
   state.loginState = 'pending'
@@ -1103,7 +1154,8 @@ async function startLogin(ctx, config, state, force = false) {
     }
 
     try {
-      const result = await loginWithQr(ctx, state, {
+      const result = await loginWithQr(ctx, config, state, {
+        shouldAbort: () => serial !== state.loginSerial,
         onPageCreated: async (page) => {
           if (serial !== state.loginSerial) {
             await page.close().catch(() => {})
@@ -1114,7 +1166,9 @@ async function startLogin(ctx, config, state, force = false) {
             if (serial !== state.loginSerial || state.loginState !== 'pending' || state.qrCaptureTask) return
             state.qrCaptureTask = (async () => {
               try {
-                const qr = await captureQrFromPage(state.activeLoginPage, 1200)
+                const activePage = state.activeLoginPage
+                if (!activePage) return
+                const qr = await captureQrFromPage(activePage, 1200, config)
                 if (qr.detected) {
                   state.qrImageDataUrl = qr.dataUrl
                   state.lastQrUpdatedAt = Date.now()
@@ -1132,7 +1186,7 @@ async function startLogin(ctx, config, state, force = false) {
         },
       })
 
-      if (serial !== state.loginSerial) return null
+      if (serial !== state.loginSerial || !result) return null
 
       state.cookie = result.cookieString
       state.cookies = result.cookies || []
@@ -1155,10 +1209,13 @@ async function startLogin(ctx, config, state, force = false) {
       state.lastError = error.message || String(error)
       throw error
     } finally {
-      if (state.qrPollingTimer) clearInterval(state.qrPollingTimer)
-      state.qrPollingTimer = null
-      state.activeLoginPage = null
-      if (state.loginTask === task) state.loginTask = null
+      // 旧任务被 force 中断时绝不能清理新任务刚建立的状态
+      if (serial === state.loginSerial) {
+        if (state.qrPollingTimer) clearInterval(state.qrPollingTimer)
+        state.qrPollingTimer = null
+        state.activeLoginPage = null
+        if (state.loginTask === task) state.loginTask = null
+      }
     }
   })()
 
@@ -1168,21 +1225,34 @@ async function startLogin(ctx, config, state, force = false) {
 
 /* ------------------------------ 短信验证码登录 ------------------------------ */
 
-// 在 SPA 里点击文字匹配的 tab / 按钮，带多组关键词兜底
-async function clickByText(page, texts, tags = ['a', 'button', 'span', 'div', 'li']) {
-  return await page.evaluate((textList, tagList) => {
+// 在 SPA 里点击文字匹配的 tab / 按钮。
+// 精确匹配优先：新版登录页上「登录」同时出现在 tab（短信验证登录）和提交按钮（登录/注册）里，
+// 旧的 includes 模糊匹配会先点到 tab，导致登录按钮永远点不到。
+async function clickByText(page, texts, tags = ['a', 'button', 'span', 'div', 'li'], debug = false) {
+  const result = await page.evaluate((textList, tagList) => {
     const targets = Array.from(document.querySelectorAll(tagList.join(',')))
+      .filter((el) => {
+        const rect = el.getBoundingClientRect()
+        return rect.width > 0 && rect.height > 0
+      })
     for (const text of textList) {
-      for (const el of targets) {
-        const label = (el.innerText || el.textContent || '').trim()
-        if (label === text || label.includes(text)) {
-          el.click()
-          return true
-        }
+      const exact = targets.find((el) => (el.innerText || el.textContent || '').trim() === text)
+      if (exact) {
+        exact.click()
+        return { clicked: true, label: text, mode: 'exact' }
       }
     }
-    return false
+    for (const text of textList) {
+      const partial = targets.find((el) => (el.innerText || el.textContent || '').trim().includes(text))
+      if (partial) {
+        partial.click()
+        return { clicked: true, label: text, mode: 'partial' }
+      }
+    }
+    return { clicked: false }
   }, texts, tags)
+  if (debug && result.clicked) logger.info(`点击了「${result.label}」（${result.mode} 匹配）`)
+  return result.clicked
 }
 
 async function clickAgreementIfNeeded(page) {
@@ -1228,29 +1298,42 @@ async function startSmsLogin(ctx, config, state, phone) {
 
   try {
     await page.goto(LOGIN_URL, { waitUntil: 'networkidle2', timeout: 120000 })
-    // 等待 SPA 渲染
+
+    // 新版登录页由服务端 first_show 决定默认 tab，可能是「账号密码登录」。
+    // 必须先切到短信登录，再找输入框；旧版先找后切，在密码优先时会直接卡死。
+    await wait(1200)
+    await clickByText(page, ['短信验证登录', '验证码登录', '短信登录'], ['a', 'button', 'span', 'li'], config.debug)
+    await wait(600)
+
     let phoneInput = null
     for (let i = 0; i < 20; i++) {
       phoneInput = await findInput(page, ['手机号', '手机号码', 'phone'])
       if (phoneInput) break
       await wait(500)
     }
-    if (!phoneInput) throw new Error('未找到手机号输入框，登录页结构可能已变化')
+    if (!phoneInput) {
+      if (config.debug) {
+        const hint = await page.evaluate(() => ({
+          url: location.href,
+          text: (document.body?.innerText || '').slice(0, 400),
+          inputs: Array.from(document.querySelectorAll('input')).map((el) => el.getAttribute('placeholder')),
+        })).catch(() => ({}))
+        logger.warn(`短信登录未找到手机号输入框：${JSON.stringify(hint)}`)
+      }
+      throw new Error('未找到手机号输入框，登录页结构可能已变化')
+    }
 
-    // 切到短信登录 tab（默认可能已是短信登录）
-    await clickByText(page, ['短信验证登录', '验证码登录', '短信登录'])
-
-    await page.evaluate((el) => {
+    await phoneInput.click({ clickCount: 3 })
+    await phoneInput.evaluate((el) => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
       setter?.call(el, '')
       el.dispatchEvent(new Event('input', { bubbles: true }))
-    }, phoneInput)
-    await phoneInput.click({ clickCount: 3 })
+    })
     await phoneInput.type(normalizedPhone, { delay: 30 })
 
     await clickAgreementIfNeeded(page)
 
-    const clicked = await clickByText(page, ['获取验证码', '发送验证码'])
+    const clicked = await clickByText(page, ['获取验证码', '发送验证码'], ['a', 'button', 'span'], config.debug)
     if (!clicked) throw new Error('未找到「获取验证码」按钮')
 
     await wait(1500)
@@ -1290,7 +1373,8 @@ async function completeSmsLogin(ctx, config, state, code) {
       await codeInput.type(normalizedCode, { delay: 40 })
 
       await clickAgreementIfNeeded(page)
-      const clicked = await clickByText(page, ['登录/注册', '登录', '注册'])
+      // 新版短信 tab 的提交按钮文字是「登录/注册」，精确匹配优先避免误点 tab 里的「登录」
+      const clicked = await clickByText(page, ['登录/注册', '登 录', '登录', '注册'], ['button', 'a', 'span'], config.debug)
       if (!clicked) throw new Error('未找到登录按钮')
 
       // 等待登录完成：出现 SUB Cookie 或页面跳转到 weibo.com
@@ -1302,8 +1386,14 @@ async function completeSmsLogin(ctx, config, state, code) {
       }
       if (!loggedIn) {
         const msg = await page.evaluate(() => {
-          const el = document.querySelector('.text-red, [class*="error"]')
-          return el?.innerText || ''
+          // 新版错误提示在 text-red / [class*="error"] 里，取可见元素的文本
+          const candidates = Array.from(document.querySelectorAll('[class*="text-red"], [class*="error"]'))
+          for (const el of candidates) {
+            const rect = el.getBoundingClientRect()
+            const text = (el.innerText || el.textContent || '').trim()
+            if (rect.width > 0 && text) return text
+          }
+          return ''
         }).catch(() => '')
         throw new Error(msg || '短信登录超时或验证码错误，请重试')
       }
@@ -1492,6 +1582,9 @@ module.exports.apply = (ctx, config) => {
 
     server.post(`${API_PREFIX}/clear`, async (koa) => {
       ++state.loginSerial
+      // 清除 Cookie 时也要终止进行中的扫码 / 短信会话，否则旧页面会继续轮询甚至回写 Cookie
+      cancelActiveLogin(state)
+      closeSmsSession(state)
       clearCookieState(state)
       await ctx.database.upsert(COOKIE_TABLE, [{
         id: 'default',
@@ -1499,6 +1592,7 @@ module.exports.apply = (ctx, config) => {
         cookies: '[]',
         updatedAt: Date.now(),
       }])
+      // 手动 Cookie 由配置项提供，不受「清除」影响，这里如实反映其仍然优先
       koa.body = getLoginPanelState(ctx, config, state)
     })
 

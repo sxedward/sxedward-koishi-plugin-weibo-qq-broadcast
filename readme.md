@@ -83,6 +83,8 @@ GitHub 仓库：https://github.com/sxedward/sxedward-koishi-plugin-weibo-qq-broa
 
 Cookie 状态判断使用 `https://m.weibo.cn/api/config`，以 `data.login === true` 且存在用户信息为有效依据。检测不到有效登录态时显示「已失效」。
 
+> 若点击刷新后一直提示「当前还没有可用二维码」，多为微博登录页改版导致二维码元素识别失败。可在高级设置里开启 `debug: true` 并重新点一次扫码登录，Koishi 日志会打印当前登录页的 URL、标题和正文摘要，便于定位；同时也可改用下方的短信验证码登录。
+
 ## 短信验证码登录
 
 在控制台登录面板的「短信验证码登录」区域：
