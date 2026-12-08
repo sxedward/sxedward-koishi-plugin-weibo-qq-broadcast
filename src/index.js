@@ -846,6 +846,45 @@ async function checkCookieValidity(ctx, config, state, options = {}) {
   return state.validity === 'valid'
 }
 
+// 直接验证任意 Cookie 字符串，不改动 state。
+// 短信登录与手动填写 Cookie 共用：必须验证有效才算成功，避免"页面已登录但 Cookie 无效"被误判。
+async function verifyCookieString(ctx, cookieString) {
+  const cookie = String(cookieString || '').trim().replace(/^Cookie\s*:\s*/i, '').trim()
+  if (!cookie) return { valid: false, error: 'Cookie 为空' }
+
+  const headers = {
+    Accept: 'application/json, text/plain, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    Referer: 'https://m.weibo.cn/',
+    'User-Agent': UA,
+    Cookie: cookie,
+  }
+  const xsrf = extractXsrfToken(cookie)
+  if (xsrf) headers['x-xsrf-token'] = xsrf
+
+  try {
+    const response = await ctx.http(WEIBO_CONFIG_API, {
+      method: 'GET',
+      headers,
+      responseType: 'json',
+      timeout: 15000,
+    })
+    const payload = parseLooseJson(response.data)
+    const valid = payload?.data?.login === true && Boolean(payload?.data?.user)
+    return {
+      valid,
+      profile: valid ? normalizeProfile(payload.data.user) : null,
+      error: valid ? null : (payload?.data?.login === true ? '未获取到用户信息' : '微博未识别该登录态，Cookie 可能已失效或不完整'),
+    }
+  } catch (error) {
+    const status = error?.response?.status
+    return {
+      valid: false,
+      error: status ? `检测请求失败（HTTP ${status}）` : (error.message || String(error)),
+    }
+  }
+}
+
 async function notifyExpiry(ctx, config, state) {
   if (config.expiryNotify === false) return
 
@@ -1403,17 +1442,26 @@ async function completeSmsLogin(ctx, config, state, code) {
     const cookieString = buildCookieString(cookies)
     closeSmsSession(state)
 
+    // 页面显示已登录不等于 Cookie 可用（可能缺少 SUB / XSRF 等关键字段），保存前先实测
+    const verification = await verifyCookieString(ctx, cookieString)
+    if (!verification.valid) {
+      state.loginState = 'error'
+      state.loginMessage = '短信登录已完成，但 Cookie 验证未通过'
+      state.lastError = verification.error || 'Cookie 无效'
+      throw new Error(`短信登录已完成，但 Cookie 验证未通过：${state.lastError}。请重试或改用扫码登录。`)
+    }
+
     state.cookie = cookieString
     state.cookies = cookies
     await saveCookieRecord(ctx, state.cookie, state.cookies)
     state.loginState = 'success'
-    state.loginMessage = '短信登录成功，Cookie 已保存'
+    state.loginMessage = '短信登录成功，Cookie 已验证有效'
     state.lastCookieRefreshAt = Date.now()
     await checkCookieValidity(ctx, config, state, { notify: false })
     if (state.profile?.screenName) {
-      state.loginMessage = `短信登录成功，当前账号：${state.profile.screenName}`
+      state.loginMessage = `短信登录成功，Cookie 已验证有效，当前账号：${state.profile.screenName}`
     }
-    logger.info('微博短信登录成功，Cookie 已保存到数据库。')
+    logger.info('微博短信登录成功，Cookie 已验证有效并保存到数据库。')
     return { success: true, message: state.loginMessage }
   } catch (error) {
     closeSmsSession(state)
@@ -1570,6 +1618,44 @@ module.exports.apply = (ctx, config) => {
     server.post(`${API_PREFIX}/check`, async (koa) => {
       await checkCookieValidity(ctx, config, state, { notify: false })
       koa.body = getLoginPanelState(ctx, config, state)
+    })
+
+    // 手动填写整串 Cookie：先实测有效性，有效才保存；无效不覆盖已保存的 Cookie
+    server.post(`${API_PREFIX}/manual-cookie`, async (koa) => {
+      const body = koa.request?.body || {}
+      const raw = String(body.cookie ?? koa.query?.cookie ?? '').trim()
+      try {
+        const verification = await verifyCookieString(ctx, raw)
+        if (!verification.valid) {
+          koa.status = 400
+          koa.body = { success: false, error: `Cookie 验证未通过：${verification.error || '微博未识别该登录态'}` }
+          return
+        }
+
+        const cookie = raw.replace(/^Cookie\s*:\s*/i, '').trim()
+        // 手动提供的是整串文本，没有逐条 cookie 对象，清空旧的 XSRF 缓存避免误用
+        state.cookie = cookie
+        state.cookies = []
+        state.lastCookieRefreshAt = Date.now()
+        await saveCookieRecord(ctx, state.cookie, state.cookies)
+
+        const account = verification.profile?.screenName
+          ? `，当前账号：${verification.profile.screenName}`
+          : ''
+        state.loginState = 'success'
+        state.loginMessage = `手动 Cookie 已验证有效并保存${account}`
+        state.lastError = null
+        await checkCookieValidity(ctx, config, state, { notify: false })
+        // 配置页的手动 Cookie 优先级更高，如实提示，避免用户以为面板里填的已生效
+        if (String(config.cookie || '').trim()) {
+          state.loginMessage += '。注意：配置页填写的手动 Cookie 优先级更高，如需使用此处保存的 Cookie，请清空配置页的 Cookie 字段'
+        }
+        logger.info('手动 Cookie 已验证有效并保存到数据库。')
+        koa.body = { success: true, message: state.loginMessage, state: getLoginPanelState(ctx, config, state) }
+      } catch (error) {
+        koa.status = 400
+        koa.body = { success: false, error: error.message || String(error) }
+      }
     })
 
     server.post(`${API_PREFIX}/start-login`, async (koa) => {

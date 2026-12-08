@@ -83,6 +83,8 @@ const useLoginState = () => {
   const state = ref<LoginPanelState | null>(null)
   const busy = ref(false)
   const smsBusy = ref(false)
+  const manualBusy = ref(false)
+  const manualResult = ref('')
   const actionError = ref('')
   let timer: number | null = null
 
@@ -178,6 +180,30 @@ const useLoginState = () => {
     }
   }
 
+  const saveManualCookie = async (cookie: string) => {
+    if (!cookie.trim()) {
+      captureError(new Error('请先粘贴 Cookie'))
+      return false
+    }
+    manualBusy.value = true
+    actionError.value = ''
+    manualResult.value = ''
+    try {
+      const result = await requestApi<SmsResult>('/manual-cookie', 'POST', { cookie })
+      if (!result.success) throw new Error(result.error || 'Cookie 验证失败')
+      manualResult.value = result.message || '手动 Cookie 已验证有效并保存'
+      if (result.state) state.value = result.state
+      await refresh()
+      return true
+    } catch (error) {
+      captureError(error)
+      await refresh()
+      return false
+    } finally {
+      manualBusy.value = false
+    }
+  }
+
   onMounted(async () => {
     await refresh()
     timer = window.setInterval(() => {
@@ -189,7 +215,7 @@ const useLoginState = () => {
     if (timer !== null) window.clearInterval(timer)
   })
 
-  return { state, busy, smsBusy, actionError, refresh, startLogin, check, clear, sendSms, loginWithSms }
+  return { state, busy, smsBusy, manualBusy, manualResult, actionError, refresh, startLogin, check, clear, sendSms, loginWithSms, saveManualCookie }
 }
 
 const LoginPanelCard = defineComponent({
@@ -198,9 +224,10 @@ const LoginPanelCard = defineComponent({
     embedded: Boolean,
   },
   setup(props) {
-    const { state, busy, smsBusy, actionError, refresh, startLogin, check, clear, sendSms, loginWithSms } = useLoginState()
+    const { state, busy, smsBusy, manualBusy, manualResult, actionError, refresh, startLogin, check, clear, sendSms, loginWithSms, saveManualCookie } = useLoginState()
     const phone = ref('')
     const smsCode = ref('')
+    const manualCookie = ref('')
 
     return () => {
       const current = state.value
@@ -318,6 +345,33 @@ const LoginPanelCard = defineComponent({
           current?.smsPending
             ? h('div', { style: 'font-size: 12px; color: var(--fg2, #57606a);' },
               `已向 ${current.smsPhone || '手机号'} 发送验证码，请输入后点击「登录」。重新获取请再次点击「获取验证码」。`)
+            : null,
+        ]),
+
+        // 手动填写 Cookie 区
+        h('div', { style: styles.smsBox }, [
+          h('div', { style: styles.smsTitle }, '手动填写 Cookie'),
+          h('div', { style: 'font-size: 12px; color: var(--fg2, #57606a); line-height: 1.6;' },
+            '从浏览器开发者工具复制 weibo.com 的完整 Cookie，粘贴后点击「验证并保存」。只有验证有效的 Cookie 才会被保存。'),
+          h('textarea', {
+            style: `${styles.input}; width: 100%; min-width: 0; min-height: 64px; resize: vertical; font-family: monospace;`,
+            placeholder: '粘贴完整 Cookie，例如：SUB=xxx; SUBP=xxx; XSRF-TOKEN=xxx',
+            value: manualCookie.value,
+            disabled: manualBusy.value,
+            onInput: (e: Event) => { manualCookie.value = (e.target as HTMLTextAreaElement).value },
+          }),
+          h('div', { style: styles.smsRow }, [
+            h('button', {
+              style: `${styles.button} ${styles.primary}${manualBusy.value || !manualCookie.value.trim() ? ` ${styles.disabled}` : ''}`,
+              disabled: manualBusy.value || !manualCookie.value.trim(),
+              onClick: () => void saveManualCookie(manualCookie.value),
+            }, manualBusy.value ? '验证中…' : '验证并保存'),
+            current?.usingManualCookie
+              ? h('span', { style: 'font-size: 12px; color: var(--fg2, #57606a);' }, '配置页已填 Cookie，优先级高于此处')
+              : null,
+          ]),
+          manualResult.value
+            ? h('div', { style: 'font-size: 12px; color: #1a7f37; line-height: 1.6;' }, manualResult.value)
             : null,
         ]),
       ])
