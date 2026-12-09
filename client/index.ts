@@ -4,6 +4,8 @@ import { defineComponent, h, onMounted, onUnmounted, ref } from 'vue'
 const API_PREFIX = '/weibo-qq-broadcast/api'
 const LOGIN_SCHEMA_ROLE = 'weibo-qq-broadcast-login'
 
+type LoginTab = 'qr' | 'sms' | 'manual'
+
 interface WeiboProfile {
   screenName: string | null
   uid: string | null
@@ -16,6 +18,7 @@ interface LoginPanelState {
   lastError: string | null
   hasCookie: boolean
   usingManualCookie: boolean
+  cookieSource: 'none' | 'config' | 'login'
   validity: 'none' | 'valid' | 'invalid' | 'unknown'
   cookieStatusText: string
   autoLoginEnabled: boolean
@@ -58,23 +61,28 @@ const formatTime = (value: number | null | undefined) => {
 const styles = {
   card: 'background: var(--card-bg, #fff); border: 1px solid var(--border, #d0d7de); border-radius: 16px; padding: 16px; box-shadow: 0 4px 16px rgba(31, 35, 40, 0.06);',
   embedCard: 'width: 100%; background: var(--card-bg, #fff); border: 1px solid var(--border, #d0d7de); border-radius: 14px; padding: 14px;',
-  title: 'font-size: 15px; font-weight: 700; margin-bottom: 12px;',
+  title: 'font-size: 15px; font-weight: 700; margin-bottom: 10px;',
+  statusBar: 'display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; padding: 8px 10px; margin-bottom: 12px; border-radius: 8px; background: var(--bg2, rgba(127,127,127,0.08)); font-size: 12px; line-height: 1.6;',
+  statusItem: 'white-space: nowrap;',
+  tabs: 'display: flex; gap: 4px; border-bottom: 1px solid var(--border, #d0d7de); margin-bottom: 12px;',
+  tab: 'appearance: none; border: none; border-bottom: 2px solid transparent; background: transparent; color: var(--fg2, #57606a); padding: 8px 12px; cursor: pointer; font-size: 13px; margin-bottom: -1px;',
+  tabActive: 'color: #0969da; border-bottom-color: #0969da; font-weight: 700;',
+  panel: 'display: grid; gap: 10px;',
   row: 'display: grid; grid-template-columns: minmax(200px, 280px) minmax(0, 1fr); gap: 12px;',
   infoBox: 'display: grid; align-content: start; gap: 8px;',
   info: 'font-size: 13px; line-height: 1.6; padding: 8px 10px; border-radius: 8px; background: var(--bg2, rgba(127,127,127,0.08));',
-  label: 'display: inline-block; min-width: 104px; font-weight: 700;',
-  qrBox: 'display: flex; align-items: center; justify-content: center; min-height: 320px; border: 1px dashed var(--border, #d0d7de); border-radius: 12px; overflow: hidden; background: var(--bg2, rgba(127,127,127,0.06));',
+  label: 'display: inline-block; min-width: 88px; font-weight: 700;',
+  qrBox: 'display: flex; align-items: center; justify-content: center; min-height: 300px; border: 1px dashed var(--border, #d0d7de); border-radius: 12px; overflow: hidden; background: var(--bg2, rgba(127,127,127,0.06));',
   qrImage: 'display: block; width: 100%; max-width: 300px; height: auto;',
   placeholder: 'padding: 20px; font-size: 13px; color: var(--fg2, #57606a); text-align: center; line-height: 1.8; white-space: pre-line;',
-  buttons: 'display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px;',
+  buttons: 'display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px;',
   button: 'appearance: none; border: 1px solid var(--border, #d0d7de); background: var(--bg2, #f6f8fa); color: var(--fg1, #1f2328); padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 13px;',
   primary: 'background: #0969da; border-color: #0969da; color: #fff;',
   disabled: 'opacity: 0.5; cursor: not-allowed;',
   danger: 'color: #cf222e;',
-  warning: 'color: #9a6700;',
+  hint: 'font-size: 12px; color: var(--fg2, #57606a); line-height: 1.6;',
+  success: 'font-size: 12px; color: #1a7f37; line-height: 1.6;',
   error: 'color: #cf222e;',
-  smsBox: 'margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border, #d0d7de); display: grid; gap: 8px;',
-  smsTitle: 'font-size: 13px; font-weight: 700;',
   smsRow: 'display: flex; gap: 8px; align-items: center; flex-wrap: wrap;',
   input: 'appearance: none; border: 1px solid var(--border, #d0d7de); background: var(--bg, #fff); color: var(--fg1, #1f2328); padding: 7px 10px; border-radius: 8px; font-size: 13px; min-width: 180px;',
 }
@@ -130,6 +138,7 @@ const useLoginState = () => {
     actionError.value = ''
     try {
       state.value = await requestApi<LoginPanelState>('/clear', 'POST')
+      manualResult.value = ''
     } catch (error) {
       captureError(error)
     } finally {
@@ -137,7 +146,7 @@ const useLoginState = () => {
     }
   }
 
-  interface SmsResult {
+  interface ActionResult {
     success: boolean
     error?: string
     message?: string
@@ -148,7 +157,7 @@ const useLoginState = () => {
     smsBusy.value = true
     actionError.value = ''
     try {
-      const result = await requestApi<SmsResult>('/sms/send', 'POST', { phone })
+      const result = await requestApi<ActionResult>('/sms/send', 'POST', { phone })
       if (!result.success) throw new Error(result.error || '验证码发送失败')
       if (result.state) state.value = result.state
       await refresh()
@@ -166,7 +175,7 @@ const useLoginState = () => {
     smsBusy.value = true
     actionError.value = ''
     try {
-      const result = await requestApi<SmsResult>('/sms/login', 'POST', { code })
+      const result = await requestApi<ActionResult>('/sms/login', 'POST', { code })
       if (!result.success) throw new Error(result.error || '短信登录失败')
       if (result.state) state.value = result.state
       await refresh()
@@ -189,7 +198,7 @@ const useLoginState = () => {
     actionError.value = ''
     manualResult.value = ''
     try {
-      const result = await requestApi<SmsResult>('/manual-cookie', 'POST', { cookie })
+      const result = await requestApi<ActionResult>('/manual-cookie', 'POST', { cookie })
       if (!result.success) throw new Error(result.error || 'Cookie 验证失败')
       manualResult.value = result.message || '手动 Cookie 已验证有效并保存'
       if (result.state) state.value = result.state
@@ -228,6 +237,7 @@ const LoginPanelCard = defineComponent({
     const phone = ref('')
     const smsCode = ref('')
     const manualCookie = ref('')
+    const activeTab = ref<LoginTab>('qr')
 
     return () => {
       const current = state.value
@@ -238,63 +248,136 @@ const LoginPanelCard = defineComponent({
           ? '#cf222e'
           : '#57606a'
       const waiting = busy.value || current?.status === 'pending'
+      const sourceText = current?.cookieSource === 'login'
+        ? '登录面板保存'
+        : current?.cookieSource === 'config'
+          ? '配置页手动填写'
+          : '无'
 
-      return h('div', {
-        style: props.embedded ? styles.embedCard : styles.card,
-        'data-weibo-qq-broadcast-login-panel': 'true',
-      }, [
-        h('div', { style: styles.title }, '微博 Cookie 登录'),
+      const tabButton = (key: LoginTab, label: string) => h('button', {
+        style: `${styles.tab}${activeTab.value === key ? ` ${styles.tabActive}` : ''}`,
+        onClick: () => { activeTab.value = key },
+      }, label)
 
-        h('div', { style: styles.row }, [
-          h('div', { style: styles.qrBox }, current?.qrImageDataUrl
-            ? h('img', { src: current.qrImageDataUrl, style: styles.qrImage })
-            : h('div', { style: styles.placeholder }, waiting
-              ? '正在从微博登录页提取二维码，请稍候…'
-              : current?.autoLoginEnabled === false
-                ? '未检测到 koishi-plugin-puppeteer。\n请先安装并启用该插件，然后点击「扫码登录」。'
-                : `当前还没有可用二维码。\n点击「扫码登录」后将自动打开登录页并提取二维码。\n登录页：${current?.loginUrl || 'https://passport.weibo.com/'}`)),
-
-          h('div', { style: styles.infoBox }, [
-            h('div', { style: styles.info }, [
-              h('span', { style: styles.label }, 'Cookie 状态'),
-              h('span', { style: `color: ${validityColor}; font-weight: 700;` }, current?.cookieStatusText || '检测中'),
-            ]),
-            h('div', { style: styles.info }, [
-              h('span', { style: styles.label }, '登录状态'),
-              h('span', null, current?.message || current?.status || '等待操作'),
-            ]),
-            h('div', { style: styles.info }, [
-              h('span', { style: styles.label }, '上次检测'),
-              h('span', null, formatTime(current?.lastCheckedAt)),
-            ]),
-            h('div', { style: styles.info }, [
-              h('span', { style: styles.label }, 'Cookie 更新'),
-              h('span', null, formatTime(current?.lastCookieRefreshAt)),
-            ]),
-            current?.profile?.screenName
-              ? h('div', { style: styles.info }, [
-                h('span', { style: styles.label }, '当前账号'),
-                h('span', null, `${current.profile.screenName}${current.profile.uid ? ` (UID ${current.profile.uid})` : ''}`),
-              ])
-              : null,
-            current?.usingManualCookie
-              ? h('div', { style: `${styles.info};${styles.warning}` }, '当前使用手动填写的 Cookie，扫码登录结果不会覆盖它。')
-              : null,
-            current?.lastError
-              ? h('div', { style: `${styles.info};${styles.error}` }, `错误：${current.lastError}`)
-              : null,
-            actionError.value
-              ? h('div', { style: `${styles.info};${styles.error}` }, `操作失败：${actionError.value}`)
-              : null,
-          ]),
+      const statusBar = h('div', { style: styles.statusBar }, [
+        h('span', { style: styles.statusItem }, [
+          'Cookie 状态：',
+          h('span', { style: `color: ${validityColor}; font-weight: 700;` }, current?.cookieStatusText || '检测中'),
         ]),
+        current?.profile?.screenName
+          ? h('span', { style: styles.statusItem }, `账号：${current.profile.screenName}${current.profile.uid ? ` (UID ${current.profile.uid})` : ''}`)
+          : null,
+        h('span', { style: styles.statusItem }, `来源：${sourceText}`),
+        h('span', { style: styles.statusItem }, `更新：${formatTime(current?.lastCookieRefreshAt)}`),
+      ])
 
+      const qrPanel = h('div', { style: styles.row }, [
+        h('div', { style: styles.qrBox }, current?.qrImageDataUrl
+          ? h('img', { src: current.qrImageDataUrl, style: styles.qrImage })
+          : h('div', { style: styles.placeholder }, waiting
+            ? '正在从微博登录页提取二维码，请稍候…'
+            : current?.autoLoginEnabled === false
+              ? '未检测到 koishi-plugin-puppeteer。\n请先安装并启用该插件，然后点击「扫码登录」。'
+              : `当前还没有可用二维码。\n点击「扫码登录」后将自动打开登录页并提取二维码。\n登录页：${current?.loginUrl || 'https://passport.weibo.com/'}`)),
+        h('div', { style: styles.infoBox }, [
+          h('div', { style: styles.info }, [
+            h('span', { style: styles.label }, '登录状态'),
+            h('span', null, current?.message || current?.status || '等待操作'),
+          ]),
+          h('div', { style: styles.info }, [
+            h('span', { style: styles.label }, '上次检测'),
+            h('span', null, formatTime(current?.lastCheckedAt)),
+          ]),
+          h('div', { style: styles.hint }, '扫码登录得到的 Cookie 会经过有效性验证，验证通过后自动保存，并优先于配置页手动填写的值。'),
+        ]),
         h('div', { style: styles.buttons }, [
           h('button', {
             style: `${styles.button} ${styles.primary}${busy.value ? ` ${styles.disabled}` : ''}`,
             disabled: busy.value,
             onClick: () => void startLogin(),
           }, waiting ? '请求中…' : '扫码登录 / 刷新二维码'),
+        ]),
+      ])
+
+      const smsPanel = h('div', { style: styles.panel }, [
+        h('div', { style: styles.hint }, '输入手机号获取验证码，登录成功后自动保存 Cookie。需要安装并启用 koishi-plugin-puppeteer。'),
+        h('div', { style: styles.smsRow }, [
+          h('input', {
+            style: styles.input,
+            type: 'tel',
+            placeholder: '手机号',
+            value: phone.value,
+            disabled: smsBusy.value,
+            onInput: (e: Event) => { phone.value = (e.target as HTMLInputElement).value },
+          }),
+          h('button', {
+            style: `${styles.button}${smsBusy.value || !phone.value ? ` ${styles.disabled}` : ''}`,
+            disabled: smsBusy.value || !phone.value,
+            onClick: () => void sendSms(phone.value),
+          }, smsBusy.value && !current?.smsPending ? '发送中…' : '获取验证码'),
+        ]),
+        current?.smsPending ? h('div', { style: styles.smsRow }, [
+          h('input', {
+            style: styles.input,
+            type: 'text',
+            placeholder: '短信验证码',
+            value: smsCode.value,
+            disabled: smsBusy.value,
+            onInput: (e: Event) => { smsCode.value = (e.target as HTMLInputElement).value },
+          }),
+          h('button', {
+            style: `${styles.button} ${styles.primary}${smsBusy.value || !smsCode.value ? ` ${styles.disabled}` : ''}`,
+            disabled: smsBusy.value || !smsCode.value,
+            onClick: () => void loginWithSms(smsCode.value),
+          }, smsBusy.value ? '登录中…' : '登录'),
+        ]) : null,
+        current?.smsPending
+          ? h('div', { style: styles.hint },
+            `已向 ${current.smsPhone || '手机号'} 发送验证码，请输入后点击「登录」。重新获取请再次点击「获取验证码」。`)
+          : null,
+      ])
+
+      const manualPanel = h('div', { style: styles.panel }, [
+        h('div', { style: styles.hint }, '从浏览器开发者工具复制 weibo.com 的完整 Cookie，粘贴后点击「验证并保存」。只有验证有效的 Cookie 才会被保存。'),
+        h('textarea', {
+          style: `${styles.input}; width: 100%; min-width: 0; min-height: 64px; resize: vertical; font-family: monospace;`,
+          placeholder: '粘贴完整 Cookie，例如：SUB=xxx; SUBP=xxx; XSRF-TOKEN=xxx',
+          value: manualCookie.value,
+          disabled: manualBusy.value,
+          onInput: (e: Event) => { manualCookie.value = (e.target as HTMLTextAreaElement).value },
+        }),
+        h('div', { style: styles.smsRow }, [
+          h('button', {
+            style: `${styles.button} ${styles.primary}${manualBusy.value || !manualCookie.value.trim() ? ` ${styles.disabled}` : ''}`,
+            disabled: manualBusy.value || !manualCookie.value.trim(),
+            onClick: () => void saveManualCookie(manualCookie.value),
+          }, manualBusy.value ? '验证中…' : '验证并保存'),
+        ]),
+        manualResult.value ? h('div', { style: styles.success }, manualResult.value) : null,
+        current?.cookieSource === 'config'
+          ? h('div', { style: styles.hint }, '当前生效的是配置页填写的 Cookie（兼容旧配置）。用上方任一方式登录成功后会自动改用登录保存的 Cookie。')
+          : null,
+      ])
+
+      return h('div', {
+        style: props.embedded ? styles.embedCard : styles.card,
+        'data-weibo-qq-broadcast-login-panel': 'true',
+      }, [
+        h('div', { style: styles.title }, '微博 Cookie 登录'),
+        statusBar,
+        current?.lastError
+          ? h('div', { style: `${styles.info};${styles.error}` }, `错误：${current.lastError}`)
+          : null,
+        actionError.value
+          ? h('div', { style: `${styles.info};${styles.error}` }, `操作失败：${actionError.value}`)
+          : null,
+        h('div', { style: styles.tabs }, [
+          tabButton('qr', '扫码登录'),
+          tabButton('sms', '短信登录'),
+          tabButton('manual', '手动 Cookie'),
+        ]),
+        activeTab.value === 'qr' ? qrPanel : activeTab.value === 'sms' ? smsPanel : manualPanel,
+        h('div', { style: styles.buttons }, [
           h('button', {
             style: `${styles.button}${busy.value ? ` ${styles.disabled}` : ''}`,
             disabled: busy.value,
@@ -305,74 +388,6 @@ const LoginPanelCard = defineComponent({
             disabled: busy.value,
             onClick: () => void clear(),
           }, '清除 Cookie'),
-        ]),
-
-        // 短信验证码登录区
-        h('div', { style: styles.smsBox }, [
-          h('div', { style: styles.smsTitle }, '短信验证码登录'),
-          h('div', { style: 'font-size: 12px; color: var(--fg2, #57606a); line-height: 1.6;' },
-            '输入手机号获取验证码，登录成功后自动保存 Cookie。需要安装并启用 koishi-plugin-puppeteer。'),
-          h('div', { style: styles.smsRow }, [
-            h('input', {
-              style: styles.input,
-              type: 'tel',
-              placeholder: '手机号',
-              value: phone.value,
-              disabled: smsBusy.value,
-              onInput: (e: Event) => { phone.value = (e.target as HTMLInputElement).value },
-            }),
-            h('button', {
-              style: `${styles.button}${smsBusy.value || !phone.value ? ` ${styles.disabled}` : ''}`,
-              disabled: smsBusy.value || !phone.value,
-              onClick: () => void sendSms(phone.value),
-            }, smsBusy.value && !current?.smsPending ? '发送中…' : '获取验证码'),
-          ]),
-          current?.smsPending ? h('div', { style: styles.smsRow }, [
-            h('input', {
-              style: styles.input,
-              type: 'text',
-              placeholder: '短信验证码',
-              value: smsCode.value,
-              disabled: smsBusy.value,
-              onInput: (e: Event) => { smsCode.value = (e.target as HTMLInputElement).value },
-            }),
-            h('button', {
-              style: `${styles.button} ${styles.primary}${smsBusy.value || !smsCode.value ? ` ${styles.disabled}` : ''}`,
-              disabled: smsBusy.value || !smsCode.value,
-              onClick: () => void loginWithSms(smsCode.value),
-            }, smsBusy.value ? '登录中…' : '登录'),
-          ]) : null,
-          current?.smsPending
-            ? h('div', { style: 'font-size: 12px; color: var(--fg2, #57606a);' },
-              `已向 ${current.smsPhone || '手机号'} 发送验证码，请输入后点击「登录」。重新获取请再次点击「获取验证码」。`)
-            : null,
-        ]),
-
-        // 手动填写 Cookie 区
-        h('div', { style: styles.smsBox }, [
-          h('div', { style: styles.smsTitle }, '手动填写 Cookie'),
-          h('div', { style: 'font-size: 12px; color: var(--fg2, #57606a); line-height: 1.6;' },
-            '从浏览器开发者工具复制 weibo.com 的完整 Cookie，粘贴后点击「验证并保存」。只有验证有效的 Cookie 才会被保存。'),
-          h('textarea', {
-            style: `${styles.input}; width: 100%; min-width: 0; min-height: 64px; resize: vertical; font-family: monospace;`,
-            placeholder: '粘贴完整 Cookie，例如：SUB=xxx; SUBP=xxx; XSRF-TOKEN=xxx',
-            value: manualCookie.value,
-            disabled: manualBusy.value,
-            onInput: (e: Event) => { manualCookie.value = (e.target as HTMLTextAreaElement).value },
-          }),
-          h('div', { style: styles.smsRow }, [
-            h('button', {
-              style: `${styles.button} ${styles.primary}${manualBusy.value || !manualCookie.value.trim() ? ` ${styles.disabled}` : ''}`,
-              disabled: manualBusy.value || !manualCookie.value.trim(),
-              onClick: () => void saveManualCookie(manualCookie.value),
-            }, manualBusy.value ? '验证中…' : '验证并保存'),
-            current?.usingManualCookie
-              ? h('span', { style: 'font-size: 12px; color: var(--fg2, #57606a);' }, '配置页已填 Cookie，优先级高于此处')
-              : null,
-          ]),
-          manualResult.value
-            ? h('div', { style: 'font-size: 12px; color: #1a7f37; line-height: 1.6;' }, manualResult.value)
-            : null,
         ]),
       ])
     }
@@ -399,7 +414,7 @@ const LoginConfigPanel = defineComponent({
       extra: props.extra,
     }, {
       title: () => '微博 Cookie 登录',
-      desc: () => '支持扫码登录与短信验证码登录，成功后自动保存 Cookie 并显示有效性。Cookie 失效时会通知配置的群/频道与管理员。',
+      desc: () => '扫码登录、短信登录、手动 Cookie 三种方式集中在此。登录后自动验证有效性并保存，失效时会通知配置的群/频道与管理员。',
       control: () => null,
       collapse: () => h('div', { style: 'margin-top: 12px;' }, [
         h(LoginPanelCard, { embedded: true }),

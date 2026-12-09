@@ -120,7 +120,7 @@ const ContentGroup = Schema.object({
 
 const CookieGroup = Schema.object({
   cookie: Schema.string().role('textarea').default('')
-    .description('手动 Cookie（可选）。留空则使用控制台扫码登录保存的 Cookie；填写后手动 Cookie 优先。'),
+    .description('手动 Cookie（兼容旧配置，可选）。推荐在页面顶部「微博 Cookie 登录」面板里粘贴并验证。登录面板保存的 Cookie 优先于此项；仅当未登录时才使用这里的值。'),
   cookieCheckInterval: Schema.number().min(1).max(1440).default(30)
     .description('Cookie 有效性检查间隔，单位：分钟。'),
   expiryNotify: Schema.boolean().default(true)
@@ -157,7 +157,10 @@ module.exports.Config = Schema.intersect([
 ]).description('微博播报（QQ 官方机器人）配置')
 
 function getCookie(config, state) {
-  return String(config.cookie || '').trim() || String(state.cookie || '').trim()
+  // 登录面板（扫码 / 短信 / 手动验证）成功保存的 Cookie 优先。
+  // 配置页的 cookie 字段仅作兜底：它在早期版本里是唯一入口，现在推荐用登录面板；
+  // 若两者并存，以最近一次登录操作保存的为准，避免"扫码成功却仍显示旧 Cookie 失效"。
+  return String(state.cookie || '').trim() || String(config.cookie || '').trim()
 }
 
 function extractXsrfToken(payload) {
@@ -1137,12 +1140,16 @@ async function renewCookies(ctx, cookies) {
 }
 
 function getLoginPanelState(ctx, config, state) {
+  const hasSavedCookie = Boolean(String(state.cookie || '').trim())
+  const hasConfigCookie = Boolean(String(config.cookie || '').trim())
   return {
     status: state.loginState,
     message: state.loginMessage,
     lastError: state.lastError,
     hasCookie: Boolean(getCookie(config, state)),
-    usingManualCookie: Boolean(String(config.cookie || '').trim()),
+    // 只有「没有登录保存的 Cookie、且配置页填了 cookie」时，配置页的值才真正生效
+    usingManualCookie: !hasSavedCookie && hasConfigCookie,
+    cookieSource: hasSavedCookie ? 'login' : (hasConfigCookie ? 'config' : 'none'),
     validity: state.validity,
     cookieStatusText: state.cookieStatusText,
     autoLoginEnabled: Boolean(ctx.puppeteer),
@@ -1227,19 +1234,28 @@ async function startLogin(ctx, config, state, force = false) {
 
       if (serial !== state.loginSerial || !result) return null
 
+      // 与短信 / 手动填写一致：先实测刚拿到的 Cookie，有效才落库并标记成功
+      const verification = await verifyCookieString(ctx, result.cookieString)
+      if (!verification.valid) {
+        state.loginState = 'error'
+        state.loginMessage = '扫码已完成，但 Cookie 未通过有效性检测'
+        state.lastError = verification.error || 'Cookie 无效'
+        throw new Error(`扫码已完成，但 Cookie 未通过有效性检测：${state.lastError}。可重试或更换网络后再次扫码。`)
+      }
+
       state.cookie = result.cookieString
       state.cookies = result.cookies || []
       await saveCookieRecord(ctx, state.cookie, state.cookies)
 
       state.loginState = 'success'
-      state.loginMessage = '扫码登录成功，Cookie 已保存'
+      state.loginMessage = '扫码登录成功，Cookie 已验证有效'
       state.qrImageDataUrl = null
       state.lastCookieRefreshAt = Date.now()
       await checkCookieValidity(ctx, config, state, { notify: false })
       if (state.profile?.screenName) {
         state.loginMessage = `扫码登录成功，当前账号：${state.profile.screenName}`
       }
-      logger.info('微博扫码登录成功，Cookie 已保存到数据库。')
+      logger.info('微博扫码登录成功，Cookie 已验证有效并保存到数据库。')
       return state.cookie
     } catch (error) {
       if (serial !== state.loginSerial) return null
@@ -1646,10 +1662,6 @@ module.exports.apply = (ctx, config) => {
         state.loginMessage = `手动 Cookie 已验证有效并保存${account}`
         state.lastError = null
         await checkCookieValidity(ctx, config, state, { notify: false })
-        // 配置页的手动 Cookie 优先级更高，如实提示，避免用户以为面板里填的已生效
-        if (String(config.cookie || '').trim()) {
-          state.loginMessage += '。注意：配置页填写的手动 Cookie 优先级更高，如需使用此处保存的 Cookie，请清空配置页的 Cookie 字段'
-        }
         logger.info('手动 Cookie 已验证有效并保存到数据库。')
         koa.body = { success: true, message: state.loginMessage, state: getLoginPanelState(ctx, config, state) }
       } catch (error) {
