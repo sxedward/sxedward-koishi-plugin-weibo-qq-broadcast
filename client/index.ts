@@ -271,14 +271,22 @@ const LoginPanelCard = defineComponent({
         h('span', { style: styles.statusItem }, `更新：${formatTime(current?.lastCookieRefreshAt)}`),
       ])
 
+      const qrPlaceholderText = waiting
+        ? '正在从微博登录页提取二维码，请稍候…'
+        : current?.status === 'success'
+          ? `✓ 扫码登录成功，Cookie 已验证并保存。\n${current.profile?.screenName ? `当前账号：${current.profile.screenName}\n` : ''}如需更换账号或重新扫码，请再次点击「扫码登录 / 刷新二维码」。`
+          : current?.status === 'error'
+            ? `二维码登录未完成。\n${current?.lastError || current?.message || '请重试'}`
+            : current?.autoLoginEnabled === false
+              ? '未检测到 koishi-plugin-puppeteer。\n请先安装并启用该插件，然后点击「扫码登录」。'
+              : `当前还没有可用二维码。\n点击「扫码登录」后将自动打开登录页并提取二维码。\n登录页：${current?.loginUrl || 'https://passport.weibo.com/'}`
+
       const qrPanel = h('div', { style: styles.row }, [
         h('div', { style: styles.qrBox }, current?.qrImageDataUrl
           ? h('img', { src: current.qrImageDataUrl, style: styles.qrImage })
-          : h('div', { style: styles.placeholder }, waiting
-            ? '正在从微博登录页提取二维码，请稍候…'
-            : current?.autoLoginEnabled === false
-              ? '未检测到 koishi-plugin-puppeteer。\n请先安装并启用该插件，然后点击「扫码登录」。'
-              : `当前还没有可用二维码。\n点击「扫码登录」后将自动打开登录页并提取二维码。\n登录页：${current?.loginUrl || 'https://passport.weibo.com/'}`)),
+          : h('div', {
+              style: `${styles.placeholder}${current?.status === 'success' ? ` ${styles.success}` : ''}${current?.status === 'error' ? ` ${styles.error}` : ''}`,
+            }, qrPlaceholderText)),
         h('div', { style: styles.infoBox }, [
           h('div', { style: styles.info }, [
             h('span', { style: styles.label }, '登录状态'),

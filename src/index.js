@@ -949,6 +949,22 @@ async function isLoggedIn(page) {
   }
 }
 
+// 清掉浏览器里残留的微博登录态。
+// koishi-plugin-puppeteer 的浏览器会保留之前扫码成功后的 Cookie；再次点「扫码登录」时，
+// isLoggedIn() 会因残留的 SUB 直接返回成功，导致二维码从不被提取，前端一直显示「没有可用二维码」。
+// 登录本就是为了重新获取 Cookie，所以每次都先清空微博域名下的 Cookie 再刷新，强制渲染新二维码。
+async function clearResidualWeiboLogin(page) {
+  try {
+    const cookies = await page.cookies()
+    const weiboCookies = cookies.filter((c) => /weibo\.com|sina\.com\.cn|\.sina\.|sina\.com/i.test(c.domain || ''))
+    if (!weiboCookies.length) return false
+    await page.deleteCookie(...weiboCookies.map((c) => ({ name: c.name, domain: c.domain, path: c.path })))
+    return true
+  } catch {
+    return false
+  }
+}
+
 // 新版微博登录页（passport.weibo.com -> h5.sinaimg.cn/m/login）是 Vue SPA：
 // - 桌面视口（Puppeteer 默认）下二维码组件直接渲染，无需点击任何 tab；
 // - 移动端才有一个「扫码登录」入口 span（内含 scan.png + 文字「扫码登录」）。
@@ -1071,12 +1087,30 @@ async function loginWithQr(ctx, config, state, options = {}) {
     await options.onPageCreated?.(page)
     await page.goto(LOGIN_URL, { waitUntil: 'networkidle2', timeout: 120000 })
 
+    // 关键：若浏览器残留着上次扫码成功后的 SUB Cookie，isLoggedIn() 会误判为已登录，
+    // 后续流程直接返回成功而从不提取二维码，前端便一直显示「没有可用二维码」。
+    // 登录的目的就是重新拿 Cookie，因此检测到残留登录态时清空微博 Cookie 并刷新，强制渲染新二维码。
+    if (await isLoggedIn(page)) {
+      if (config.debug) logger.info('检测到浏览器残留微博登录态，清理后重新加载登录页')
+      const cleared = await clearResidualWeiboLogin(page)
+      if (cleared) {
+        await page.reload({ waitUntil: 'networkidle2', timeout: 120000 }).catch(() => {})
+        await wait(1000)
+      }
+    }
+
     // 桌面视口下二维码组件会自动渲染；移动端布局才需要点「扫码登录」入口。
     // 先尝试一次，避免对已渲染的页面做多余点击。
     let qr = await captureQrFromPage(page, 3000, config)
     for (let i = 0; i < 3 && !qr.detected; i++) {
       if (options.shouldAbort?.()) return null
-      if (await isLoggedIn(page)) break
+      // 不要在没拿到二维码时因残留登录态提前退出——那会让前端二维码一直是空的。
+      // 残留登录态已在上方清理；这里只把 isLoggedIn 作为"已扫码完成"的兜底判断，
+      // 且即便如此也先尝试抓一次二维码供前端展示。
+      if (await isLoggedIn(page)) {
+        qr = await captureQrFromPage(page, 3000, config)
+        if (qr.detected) break
+      }
       await clickQrTabIfNeeded(page)
       await wait(1200)
       qr = await captureQrFromPage(page, 5000, config)
