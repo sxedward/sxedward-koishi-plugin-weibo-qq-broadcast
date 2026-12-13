@@ -769,13 +769,42 @@ function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+// 拼接 Cookie 串时按名称去重。
+// 关键点：CDP 的 Network.getAllCookies() 返回全域 Cookie，同一个名字（尤其 SUB）可能
+// 在 .weibo.com、.weibo.cn、passport.weibo.com 等多个域下各有一份，且值可能一旧一新。
+// 若原样拼接会得到「SUB=旧值; SUB=新值」，请求时带上两份 SUB，微博服务端取到哪份不确定，
+// 取到失效的旧值就会返回 login:false，于是扫码明明成功却报「Cookie 未通过有效性检测」。
+// 同名只保留一个值，优先级：主域 .weibo.com/.weibo.cn > 子域 > sina 域；同级取更长者。
+function cookieDomainPriority(domain) {
+  const d = String(domain || '').replace(/^\./, '').toLowerCase()
+  if (/^weibo\.(com|cn)$/.test(d)) return 3
+  if (d.includes('weibo.com') || d.includes('weibo.cn')) return 2
+  if (d.includes('sina.com.cn') || d.includes('sina.cn')) return 1
+  return d ? 0 : 2
+}
+
 function buildCookieString(cookies) {
-  return cookies
-    .filter((cookie) => cookie?.name && cookie?.value && (
-      !cookie.domain || cookie.domain.includes('weibo.com') || cookie.domain.includes('weibo.cn')
-    ))
-    .map((cookie) => `${cookie.name}=${cookie.value}`)
-    .join('; ')
+  const isWeiboRelated = (domain) => {
+    if (!domain) return true
+    const d = String(domain)
+    return d.includes('weibo.com') || d.includes('weibo.cn')
+      || d.includes('sina.com.cn') || d.includes('sina.cn')
+  }
+  const merged = new Map()
+  for (const cookie of cookies || []) {
+    if (!cookie?.name || !cookie?.value) continue
+    if (!isWeiboRelated(cookie.domain)) continue
+    const name = String(cookie.name)
+    const value = String(cookie.value)
+    const candidate = { value, priority: cookieDomainPriority(cookie.domain) }
+    const prev = merged.get(name)
+    if (!prev
+      || candidate.priority > prev.priority
+      || (candidate.priority === prev.priority && value.length >= prev.value.length)) {
+      merged.set(name, candidate)
+    }
+  }
+  return Array.from(merged, ([name, entry]) => `${name}=${entry.value}`).join('; ')
 }
 
 function normalizeProfile(user) {
@@ -1164,12 +1193,25 @@ async function collectLoginCookies(page, config = {}) {
     return await page.cookies()
   }
 
+  // 统计同名重复项，便于确认「一旧一新」的 SUB 是否已被去重（只记录名字与条数，不记值）。
+  const reportDuplicates = (cookies) => {
+    if (!config?.debug) return
+    const counts = new Map()
+    for (const c of cookies || []) {
+      if (!c?.name) continue
+      counts.set(c.name, (counts.get(c.name) || 0) + 1)
+    }
+    const dup = Array.from(counts, ([name, n]) => [name, n]).filter(([, n]) => n > 1)
+    logger.info(`登录 Cookie 去重：原始 ${(cookies || []).length} 条，重复字段 ${dup.length ? dup.map(([name, n]) => `${name}x${n}`).join(', ') : '无'}`)
+  }
+
   let best = { cookies: [], cookieString: '' }
   for (let attempt = 0; attempt < 8; attempt++) {
     let cookies = []
     try {
       cookies = await snapshot()
     } catch {}
+    if (attempt === 0) reportDuplicates(cookies)
     const cookieString = buildCookieString(cookies)
     const match = /(?:^|;\s*)SUB=([^;]*)/i.exec(cookieString)
     const subLength = match ? match[1].trim().length : 0

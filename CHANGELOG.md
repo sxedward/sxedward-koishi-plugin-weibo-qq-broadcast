@@ -1,5 +1,11 @@
 # 更新日志
 
+## 1.5.6 (2026-12-14)
+
+- **修复点击「短信登录 / 手动 Cookie」等标签后 Koishi 跳到欢迎页、跳回后登录内容消失**：登录面板与日志面板里的原生 `<button>` 未声明 `type="button"`，嵌入 Koishi 配置表单后点击会被当作表单提交，触发配置重载与页面跳转。现给所有按钮补上 `type="button"` 并在点击时 `preventDefault()`，点击标签只在面板内部切换，不再触发 Koishi 页面跳转。
+- **修复扫码成功却报「Cookie 未通过有效性检测：微博未识别该登录态」**：1.5.5 改用 CDP 全域取样后，`Network.getAllCookies()` 会返回同一名称在多个域下的副本（例如 `SUB` 同时存在于 `.weibo.com` 与 `passport.weibo.com`，值一旧一新），`buildCookieString()` 不去重，拼出 `SUB=旧值; SUB=新值`，验证请求带上两份 `SUB` 时微博可能取到失效的旧值，返回 `login:false`。现按名称去重，优先级为主域 `.weibo.com`/`.weibo.cn` > 子域 > sina 域，同级取更长的值；并支持 `sina.com.cn` 域的登录态字段。开启 `debug: true` 会打印被去重的同名字段与条数（不打印值）。
+- 前端产物已重建，登录面板标题显示 `v1.5.6`。
+
 ## 1.5.5 (2026-12-13)
 
 - **修复扫码成功仍报「Cookie 为空」**：1.5.3 修复了空 `SUB` 的误判，但扫码成功后微博会连续重定向，代码在检测到登录后又单独取一次 `page.cookies()`，正好撞上 Cookie 写入的中间态（此时 `SUB` 又变空），且 `page.cookies()` 看不到 `.weibo.com` 等跨域域下的 Cookie。现改为登录后等待页面稳定，再用 CDP `Network.getAllCookies()` 做全域多次采样，取到含非空 `SUB` 的完整 Cookie 串才继续；始终取不到会给出明确提示而不是空串。

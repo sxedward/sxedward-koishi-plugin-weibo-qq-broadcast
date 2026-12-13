@@ -317,11 +317,12 @@ const LogCard = defineComponent({
         : h('div', { style: styles.placeholder }, '暂无日志。登录、Cookie 检查与播报过程中的信息会显示在这里。')),
       h('div', { style: styles.buttons }, [
         h('button', {
+          type: 'button',
           style: styles.button,
-          onClick: () => { autoRefresh.value = !autoRefresh.value },
+          onClick: (e: Event) => { e.preventDefault(); autoRefresh.value = !autoRefresh.value },
         }, autoRefresh.value ? '暂停自动刷新' : '继续自动刷新'),
-        h('button', { style: styles.button, onClick: () => void refresh() }, '立即刷新'),
-        h('button', { style: `${styles.button} ${styles.danger}`, onClick: () => void clear() }, '清空日志'),
+        h('button', { type: 'button', style: styles.button, onClick: (e: Event) => { e.preventDefault(); void refresh() } }, '立即刷新'),
+        h('button', { type: 'button', style: `${styles.button} ${styles.danger}`, onClick: (e: Event) => { e.preventDefault(); void clear() } }, '清空日志'),
         h('span', { style: styles.hint }, `共 ${state.value.total} 条，显示最近 ${state.value.logs.length} 条`),
       ]),
       actionError.value
@@ -359,8 +360,9 @@ const LoginPanelCard = defineComponent({
           : '无'
 
       const tabButton = (key: LoginTab, label: string) => h('button', {
+        type: 'button',
         style: `${styles.tab}${activeTab.value === key ? ` ${styles.tabActive}` : ''}`,
-        onClick: () => { activeTab.value = key },
+        onClick: (e: Event) => { e.preventDefault(); activeTab.value = key },
       }, label)
 
       const statusBar = h('div', { style: styles.statusBar }, [
@@ -404,9 +406,10 @@ const LoginPanelCard = defineComponent({
         ]),
         h('div', { style: styles.buttons }, [
           h('button', {
+            type: 'button',
             style: `${styles.button} ${styles.primary}${busy.value ? ` ${styles.disabled}` : ''}`,
             disabled: busy.value,
-            onClick: () => void startLogin(),
+            onClick: (e: Event) => { e.preventDefault(); void startLogin() },
           }, waiting ? '请求中…' : '扫码登录 / 刷新二维码'),
         ]),
       ])
@@ -423,9 +426,10 @@ const LoginPanelCard = defineComponent({
             onInput: (e: Event) => { phone.value = (e.target as HTMLInputElement).value },
           }),
           h('button', {
+            type: 'button',
             style: `${styles.button}${smsBusy.value || !phone.value ? ` ${styles.disabled}` : ''}`,
             disabled: smsBusy.value || !phone.value,
-            onClick: () => void sendSms(phone.value),
+            onClick: (e: Event) => { e.preventDefault(); void sendSms(phone.value) },
           }, smsBusy.value && !current?.smsPending ? '发送中…' : '获取验证码'),
         ]),
         current?.smsPending ? h('div', { style: styles.smsRow }, [
@@ -438,9 +442,10 @@ const LoginPanelCard = defineComponent({
             onInput: (e: Event) => { smsCode.value = (e.target as HTMLInputElement).value },
           }),
           h('button', {
+            type: 'button',
             style: `${styles.button} ${styles.primary}${smsBusy.value || !smsCode.value ? ` ${styles.disabled}` : ''}`,
             disabled: smsBusy.value || !smsCode.value,
-            onClick: () => void loginWithSms(smsCode.value),
+            onClick: (e: Event) => { e.preventDefault(); void loginWithSms(smsCode.value) },
           }, smsBusy.value ? '登录中…' : '登录'),
         ]) : null,
         current?.smsPending
@@ -460,9 +465,10 @@ const LoginPanelCard = defineComponent({
         }),
         h('div', { style: styles.smsRow }, [
           h('button', {
+            type: 'button',
             style: `${styles.button} ${styles.primary}${manualBusy.value || !manualCookie.value.trim() ? ` ${styles.disabled}` : ''}`,
             disabled: manualBusy.value || !manualCookie.value.trim(),
-            onClick: () => void saveManualCookie(manualCookie.value),
+            onClick: (e: Event) => { e.preventDefault(); void saveManualCookie(manualCookie.value) },
           }, manualBusy.value ? '验证中…' : '验证并保存'),
         ]),
         manualResult.value ? h('div', { style: styles.success }, manualResult.value) : null,
@@ -497,14 +503,16 @@ const LoginPanelCard = defineComponent({
         activeTab.value === 'qr' ? qrPanel : smsPanel,
         h('div', { style: styles.buttons }, [
           h('button', {
+            type: 'button',
             style: `${styles.button}${busy.value ? ` ${styles.disabled}` : ''}`,
             disabled: busy.value,
-            onClick: () => void check(),
+            onClick: (e: Event) => { e.preventDefault(); void check() },
           }, '立即检查'),
           h('button', {
+            type: 'button',
             style: `${styles.button} ${styles.danger}${busy.value ? ` ${styles.disabled}` : ''}`,
             disabled: busy.value,
-            onClick: () => void clear(),
+            onClick: (e: Event) => { e.preventDefault(); void clear() },
           }, '清除 Cookie'),
         ]),
       ])
