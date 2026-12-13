@@ -4,7 +4,7 @@ import { defineComponent, h, onMounted, onUnmounted, onUpdated, ref } from 'vue'
 const API_PREFIX = '/weibo-qq-broadcast/api'
 const LOGIN_SCHEMA_ROLE = 'weibo-qq-broadcast-login'
 
-type LoginTab = 'qr' | 'sms' | 'manual'
+type LoginTab = 'qr' | 'sms'
 
 interface WeiboProfile {
   screenName: string | null
@@ -13,6 +13,7 @@ interface WeiboProfile {
 }
 
 interface LoginPanelState {
+  version?: string
   status: 'idle' | 'pending' | 'success' | 'error'
   message: string
   lastError: string | null
@@ -101,6 +102,8 @@ const styles = {
   error: 'color: #cf222e;',
   smsRow: 'display: flex; gap: 8px; align-items: center; flex-wrap: wrap;',
   input: 'appearance: none; border: 1px solid var(--border, #d0d7de); background: var(--bg, #fff); color: var(--fg1, #1f2328); padding: 7px 10px; border-radius: 8px; font-size: 13px; min-width: 180px;',
+  divider: 'border-top: 1px solid var(--border, #d0d7de); margin-top: 6px; padding-top: 12px; display: grid; gap: 10px;',
+  subTitle: 'font-size: 13px; font-weight: 700; color: var(--fg1, #1f2328);',
   logBox: 'max-height: 260px; overflow-y: auto; border: 1px solid var(--border, #d0d7de); border-radius: 8px; padding: 8px 10px; background: var(--bg2, rgba(127,127,127,0.06)); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.6;',
   logRow: 'display: grid; grid-template-columns: 76px 44px minmax(0, 1fr); gap: 8px; padding: 2px 0; border-bottom: 1px solid rgba(127,127,127,0.12); word-break: break-all;',
 }
@@ -444,10 +447,10 @@ const LoginPanelCard = defineComponent({
           ? h('div', { style: styles.hint },
             `已向 ${current.smsPhone || '手机号'} 发送验证码，请输入后点击「登录」。重新获取请再次点击「获取验证码」。`)
           : null,
-      ])
-
-      const manualPanel = h('div', { style: styles.panel }, [
-        h('div', { style: styles.hint }, '从浏览器开发者工具复制 weibo.com 的完整 Cookie，粘贴后点击「验证并保存」。只有验证有效的 Cookie 才会被保存。'),
+        // 手动填写 Cookie 紧跟在短信验证码下方，作为同一面板里的第二块区域
+        h('div', { style: styles.divider }, [
+          h('div', { style: styles.subTitle }, '手动填写 Cookie'),
+          h('div', { style: styles.hint }, '如果扫码或短信登录不可用，可从浏览器开发者工具复制 weibo.com 的完整 Cookie，粘贴后点击「验证并保存」。只有验证有效的 Cookie 才会被保存。'),
         h('textarea', {
           style: `${styles.input}; width: 100%; min-width: 0; min-height: 64px; resize: vertical; font-family: monospace;`,
           placeholder: '粘贴完整 Cookie，例如：SUB=xxx; SUBP=xxx; XSRF-TOKEN=xxx',
@@ -466,13 +469,20 @@ const LoginPanelCard = defineComponent({
         current?.cookieSource === 'config'
           ? h('div', { style: styles.hint }, '当前生效的是配置页填写的 Cookie（兼容旧配置）。用上方任一方式登录成功后会自动改用登录保存的 Cookie。')
           : null,
+        ]),
       ])
 
       return h('div', {
         style: props.embedded ? styles.embedCard : styles.card,
         'data-weibo-qq-broadcast-login-panel': 'true',
       }, [
-        h('div', { style: styles.title }, '微博 Cookie 登录'),
+        h('div', { style: styles.title }, [
+          '微博 Cookie 登录 ',
+          h('span', {
+            style: 'font-size: 11px; font-weight: 400; color: var(--fg2, #57606a);',
+            title: '若此处版本低于实际安装版本，说明浏览器缓存了旧界面，请强制刷新（Ctrl+F5）后重试',
+          }, `v${current?.version || '?'}`),
+        ]),
         statusBar,
         current?.lastError
           ? h('div', { style: `${styles.info};${styles.error}` }, `错误：${current.lastError}`)
@@ -482,10 +492,9 @@ const LoginPanelCard = defineComponent({
           : null,
         h('div', { style: styles.tabs }, [
           tabButton('qr', '扫码登录'),
-          tabButton('sms', '短信登录'),
-          tabButton('manual', '手动填写 Cookie'),
+          tabButton('sms', '短信登录 / 手动 Cookie'),
         ]),
-        activeTab.value === 'qr' ? qrPanel : activeTab.value === 'sms' ? smsPanel : manualPanel,
+        activeTab.value === 'qr' ? qrPanel : smsPanel,
         h('div', { style: styles.buttons }, [
           h('button', {
             style: `${styles.button}${busy.value ? ` ${styles.disabled}` : ''}`,

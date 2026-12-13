@@ -17,6 +17,7 @@ const path = require('node:path')
 const { Logger, Schema, h, sleep } = require('koishi')
 
 const name = 'weibo-qq-broadcast'
+const PKG_VERSION = require('../package.json').version
 const logger = new Logger(name)
 
 // 控制台设置页的「插件日志」面板读取这里的历史记录。只保留最近若干条，避免长时间运行后无限增长。
@@ -1144,6 +1145,47 @@ async function captureQrFromPage(page, timeout = 1500, config = {}) {
   }
 }
 
+// 扫码成功后微博会连续重定向，Cookie 在跳转中间态可能为空或只写了一半。
+// 单点 page.cookies() 既容易撞上这个中间态，又只能看到当前页可见的 Cookie；
+// 而 SUB 常常写在 .weibo.com 等跨域域下，当前页（passport / 回调页）未必可见。
+// 这里用 CDP 全域接口取样，并多次采样，直到拿到包含非空 SUB 的 Cookie 串。
+async function collectLoginCookies(page, config = {}) {
+  const snapshot = async () => {
+    try {
+      const client = await page.createCDPSession()
+      try {
+        await client.send('Network.enable')
+        const { cookies } = await client.send('Network.getAllCookies')
+        if (Array.isArray(cookies)) return cookies
+      } finally {
+        await client.detach().catch(() => {})
+      }
+    } catch {}
+    return await page.cookies()
+  }
+
+  let best = { cookies: [], cookieString: '' }
+  for (let attempt = 0; attempt < 8; attempt++) {
+    let cookies = []
+    try {
+      cookies = await snapshot()
+    } catch {}
+    const cookieString = buildCookieString(cookies)
+    const match = /(?:^|;\s*)SUB=([^;]*)/i.exec(cookieString)
+    const subLength = match ? match[1].trim().length : 0
+    if (config.debug) {
+      logger.info(`登录 Cookie 采样 ${attempt + 1}：${cookies.length} 条，Cookie 串长度 ${cookieString.length}，SUB 长度 ${subLength}`)
+    }
+    if (subLength > 0 && cookieString.length > best.cookieString.length) {
+      best = { cookies, cookieString }
+    }
+    // 至少采样两次：让 SSO 跳转的后续 Cookie 写完，取最完整的一次
+    if (subLength > 0 && attempt >= 1) break
+    await wait(1000)
+  }
+  return best
+}
+
 async function loginWithQr(ctx, config, state, options = {}) {
   if (!ctx.puppeteer?.page) throw new Error('未检测到可用的 Puppeteer 服务')
   if (!ctx.puppeteer.browser && typeof ctx.puppeteer.start === 'function') {
@@ -1186,8 +1228,10 @@ async function loginWithQr(ctx, config, state, options = {}) {
     }
 
     if (await isLoggedIn(page)) {
-      const cookies = await page.cookies()
-      return { cookies, cookieString: buildCookieString(cookies) }
+      // 不要在检测到登录后立刻取一次 page.cookies()：此时可能正处于跳转中间态。
+      // 用全域多次采样，确保拿到非空 SUB 的完整 Cookie。
+      await wait(1500)
+      return await collectLoginCookies(page, config)
     }
 
     if (!qr?.detected) qr = await captureQrFromPage(page, 15000, config)
@@ -1215,8 +1259,14 @@ async function loginWithQr(ctx, config, state, options = {}) {
     if (options.shouldAbort?.()) return null
     if (!(await isLoggedIn(page))) throw new Error('扫码登录超时')
 
-    const cookies = await page.cookies()
-    return { cookies, cookieString: buildCookieString(cookies) }
+    // 扫码完成后微博会连续重定向写入 Cookie，等待页面稳定后做全域多次采样，
+    // 避免单点取样撞上 SUB 空值中间态或漏掉当前页不可见的跨域 Cookie。
+    await wait(1500)
+    const collected = await collectLoginCookies(page, config)
+    if (!collected.cookieString) {
+      throw new Error(`扫码已完成但未取到有效 Cookie（可开启 debug 查看各次采样长度）。请确认微博 App 已登录并重试`)
+    }
+    return collected
   } finally {
     await page.close().catch(() => {})
   }
@@ -1246,6 +1296,8 @@ function getLoginPanelState(ctx, config, state) {
   const hasSavedCookie = Boolean(String(state.cookie || '').trim())
   const hasConfigCookie = Boolean(String(config.cookie || '').trim())
   return {
+    // 供前端显示实际加载的服务端版本，用于区分「浏览器缓存了旧前端」与「服务端未更新」
+    version: PKG_VERSION,
     status: state.loginState,
     message: state.loginMessage,
     lastError: state.lastError,
