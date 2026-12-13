@@ -949,19 +949,42 @@ async function isLoggedIn(page) {
   }
 }
 
-// 清掉浏览器里残留的微博登录态。
-// koishi-plugin-puppeteer 的浏览器会保留之前扫码成功后的 Cookie；再次点「扫码登录」时，
-// isLoggedIn() 会因残留的 SUB 直接返回成功，导致二维码从不被提取，前端一直显示「没有可用二维码」。
-// 登录本就是为了重新获取 Cookie，所以每次都先清空微博域名下的 Cookie 再刷新，强制渲染新二维码。
-async function clearResidualWeiboLogin(page) {
+// 清掉浏览器里残留的微博登录态（含跨域 SSO Cookie）。
+// koishi-plugin-puppeteer 会跨登录复用浏览器上下文，残留登录态带来两类问题：
+//   1) 当前页可见的 SUB 让 isLoggedIn() 误判为已登录，跳过二维码提取；
+//   2) 跨域的 .weibo.cn / .sina.com.cn SSO Cookie 当前页看不到，却会在换账号时把旧登录态带回。
+// page.cookies() 只返回当前页面可见的 Cookie，删不到跨域残留，因此优先走 CDP 全域接口。
+async function clearResidualWeiboLogin(page, config = {}) {
+  const isWeiboDomain = (domain) => /weibo\.(com|cn)|sina\.(com|cn)/i.test(domain || '')
+  const isXsrf = (name) => /^(X-CSRF-TOKEN|XSRF-TOKEN|XSRF)$/i.test(name || '')
+  let client = null
   try {
-    const cookies = await page.cookies()
-    const weiboCookies = cookies.filter((c) => /weibo\.com|sina\.com\.cn|\.sina\.|sina\.com/i.test(c.domain || ''))
-    if (!weiboCookies.length) return false
-    await page.deleteCookie(...weiboCookies.map((c) => ({ name: c.name, domain: c.domain, path: c.path })))
+    client = await page.createCDPSession()
+    await client.send('Network.enable')
+    const { cookies } = await client.send('Network.getAllCookies')
+    const stale = (cookies || []).filter((c) => isWeiboDomain(c.domain) && !isXsrf(c.name))
+    if (!stale.length) return false
+    for (const c of stale) {
+      await client.send('Network.deleteCookies', { name: c.name, domain: c.domain, path: c.path })
+    }
+    if (config.debug) {
+      logger.info(`已清理浏览器残留微博 Cookie（${stale.length} 条）：${stale.map((c) => `${c.name}@${c.domain}`).join(', ')}`)
+    }
     return true
-  } catch {
-    return false
+  } catch (error) {
+    if (config.debug) logger.warn(`全域 Cookie 清理失败，回退到当前页清理：${error.message || error}`)
+    // 回退：只能清当前页可见的 Cookie（旧行为，仍好过不清理）
+    try {
+      const cookies = await page.cookies()
+      const stale = cookies.filter((c) => isWeiboDomain(c.domain) && !isXsrf(c.name))
+      if (!stale.length) return false
+      await page.deleteCookie(...stale.map((c) => ({ name: c.name, domain: c.domain, path: c.path })))
+      return true
+    } catch {
+      return false
+    }
+  } finally {
+    if (client) await client.detach().catch(() => {})
   }
 }
 
@@ -1087,13 +1110,14 @@ async function loginWithQr(ctx, config, state, options = {}) {
     await options.onPageCreated?.(page)
     await page.goto(LOGIN_URL, { waitUntil: 'networkidle2', timeout: 120000 })
 
-    // 关键：若浏览器残留着上次扫码成功后的 SUB Cookie，isLoggedIn() 会误判为已登录，
-    // 后续流程直接返回成功而从不提取二维码，前端便一直显示「没有可用二维码」。
-    // 登录的目的就是重新拿 Cookie，因此检测到残留登录态时清空微博 Cookie 并刷新，强制渲染新二维码。
-    if (await isLoggedIn(page)) {
-      if (config.debug) logger.info('检测到浏览器残留微博登录态，清理后重新加载登录页')
-      const cleared = await clearResidualWeiboLogin(page)
+    // 关键：浏览器可能残留上次扫码后的登录态。当前页可见的 SUB 会让 isLoggedIn() 误判为已登录、
+    // 跳过二维码提取；跨域的 .weibo.cn / .sina.com.cn SSO Cookie 则会在换账号时把旧登录态带回。
+    // 登录本就是为了重新拿 Cookie，所以每次都无条件清理全域残留并刷新，强制渲染新二维码。
+    // 注意不能只在 isLoggedIn() 为真时清理——跨域残留不被它检测到，会漏网。
+    {
+      const cleared = await clearResidualWeiboLogin(page, config)
       if (cleared) {
+        if (config.debug) logger.info('已清理浏览器残留微博登录态，重新加载登录页')
         await page.reload({ waitUntil: 'networkidle2', timeout: 120000 }).catch(() => {})
         await wait(1000)
       }

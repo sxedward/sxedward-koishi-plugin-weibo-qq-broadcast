@@ -1,5 +1,12 @@
 # 更新日志
 
+## 1.5.2 (2026-12-13)
+
+- **清理浏览器残留登录态时覆盖跨域 SSO Cookie**：原 `clearResidualWeiboLogin()` 用 `page.cookies()` 取待删列表，只能看到当前页面可见的 Cookie，删不到 `.weibo.cn` 的 `SUB` 和 `.sina.com.cn` 的 `SSOLoginState` 等跨域残留；且仅在 `isLoggedIn()` 为真时才清理，跨域残留因此完全漏网。现改用 CDP `Network.getAllCookies()` 获取全域 Cookie 后统一删除，并改为**每次扫码登录都无条件清理**（否则换账号时残留的跨域 SSO Cookie 会把旧登录态带回，导致扫新号却存成旧号）。
+- 清理时保留 `X-CSRF-TOKEN` 等 XSRF 令牌（登录页自身需要，误删虽会自动重建但无谓）；CDP 接口不可用时回退到旧的 `page.cookies()` 清理，保证兼容。
+- 开启 `debug: true` 时日志会打印清理条数与逐条 Cookie 域名，便于核对。
+- 本次经真实 Chrome 注入跨域残留端到端验证：全域残留清除干净、XSRF 令牌保留、reload 后二维码正常渲染。
+
 ## 1.5.1 (2026-12-13)
 
 - **修复「扫码登录成功但面板一直显示『没有可用二维码』」**：根因是 `koishi-plugin-puppeteer` 的浏览器会保留上次扫码成功后的微博 Cookie，再次点扫码时 `isLoggedIn()` 因残留的 `SUB` 直接走成功分支返回，**从不提取二维码**，前端便一直显示「没有可用二维码」，与日志里的「扫码成功」自相矛盾。现每次登录先检测并清除浏览器里残留的微博 Cookie 再刷新登录页，强制渲染并提取新二维码。
