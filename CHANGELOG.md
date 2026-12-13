@@ -1,5 +1,18 @@
 # 更新日志
 
+## 1.5.4 (2026-12-13)
+
+- **插件设置页新增「插件日志」面板**：与登录面板一起显示在「微博 Cookie 登录」配置组内，每 2 秒自动刷新，展示最近 200 条日志（时间、级别、内容），支持暂停/继续、立即刷新与清空。面板会提示是否需要到「高级设置」开启详细调试日志。
+- 新增 `GET /weibo-qq-broadcast/api/logs` 与 `POST /weibo-qq-broadcast/api/logs/clear`；日志缓冲区上限 200 条，只记录本插件日志且不打印 Cookie 值，原有 Koishi 控制台输出不受影响。
+- **手动 Cookie 入口统一**：配置页「Cookie 与失效通知」中重复的 Cookie 输入框改为隐藏（旧配置里的值仍兼容生效，登录面板保存的值依旧优先），手动填写统一到登录面板的「手动填写 Cookie」标签页。
+
+## 1.5.3 (2026-12-13)
+
+- **修复扫码完成后报「Cookie 为空」**：微博登录过程中会先写入一个**值为空**的 `SUB` Cookie，旧 `isLoggedIn()` 只判断是否存在名为 `SUB` 的 Cookie，就把这个中间态当成登录成功，导致提前结束扫码等待；而 `buildCookieString()` 会过滤空值 Cookie，最终拿到的 Cookie 串为空，验证时报「Cookie 为空」。现 `isLoggedIn()` 要求 `SUB` 同时具有非空值，空值会继续等待扫码完成。
+- 短信登录的登录态判断同样受益于此修复，不会再因空 `SUB` 提前结束验证码等待。
+- 开启 `debug: true` 时，扫码与短信登录在验证前会打印 Cookie 串总长度、Cookie 条数以及 `SUB` / `SUBP` / `ALF` / `XSRF-TOKEN` / `SSOLoginState` 的字段长度（不打印值本身），便于定位后续微博登录页改版导致的取值为空问题。
+- 「Cookie 为空」的报错补充排查提示。
+
 ## 1.5.2 (2026-12-13)
 
 - **清理浏览器残留登录态时覆盖跨域 SSO Cookie**：原 `clearResidualWeiboLogin()` 用 `page.cookies()` 取待删列表，只能看到当前页面可见的 Cookie，删不到 `.weibo.cn` 的 `SUB` 和 `.sina.com.cn` 的 `SSOLoginState` 等跨域残留；且仅在 `isLoggedIn()` 为真时才清理，跨域残留因此完全漏网。现改用 CDP `Network.getAllCookies()` 获取全域 Cookie 后统一删除，并改为**每次扫码登录都无条件清理**（否则换账号时残留的跨域 SSO Cookie 会把旧登录态带回，导致扫新号却存成旧号）。

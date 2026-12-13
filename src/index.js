@@ -19,6 +19,29 @@ const { Logger, Schema, h, sleep } = require('koishi')
 const name = 'weibo-qq-broadcast'
 const logger = new Logger(name)
 
+// 控制台设置页的「插件日志」面板读取这里的历史记录。只保留最近若干条，避免长时间运行后无限增长。
+const LOG_HISTORY_LIMIT = 200
+const logHistory = []
+
+const stringifyLogArg = (value) => {
+  if (typeof value === 'string') return value
+  if (value instanceof Error) return value.stack || value.message
+  try { return JSON.stringify(value) } catch { return String(value) }
+}
+
+// 把本插件的日志同时写入内存缓冲区，不影响原本输出到 Koishi 控制台的行为。
+for (const level of ['info', 'warn', 'error', 'debug']) {
+  const original = typeof logger[level] === 'function' ? logger[level].bind(logger) : null
+  if (!original) continue
+  logger[level] = (...args) => {
+    logHistory.push({ time: Date.now(), level, message: args.map(stringifyLogArg).join(' ') })
+    if (logHistory.length > LOG_HISTORY_LIMIT) {
+      logHistory.splice(0, logHistory.length - LOG_HISTORY_LIMIT)
+    }
+    original(...args)
+  }
+}
+
 const LOGIN_SCHEMA_ROLE = 'weibo-qq-broadcast-login'
 const API_PREFIX = '/weibo-qq-broadcast/api'
 const LOGIN_URL = 'https://passport.weibo.com/'
@@ -119,8 +142,10 @@ const ContentGroup = Schema.object({
 }).description('推送内容').collapse()
 
 const CookieGroup = Schema.object({
-  cookie: Schema.string().role('textarea').default('')
-    .description('手动 Cookie（兼容旧配置，可选）。推荐在页面顶部「微博 Cookie 登录」面板里粘贴并验证。登录面板保存的 Cookie 优先于此项；仅当未登录时才使用这里的值。'),
+  // 旧配置里的 cookie 仍然生效（getCookie 兜底读取），但界面入口统一到登录面板，
+  // 用 hidden 保留字段值、不再重复显示一个输入框。
+  cookie: Schema.string().role('hidden').default('')
+    .description('旧配置兼容字段，已隐藏。手动填写 Cookie 请在「微博 Cookie 登录」面板的「手动填写 Cookie」标签页操作。'),
   cookieCheckInterval: Schema.number().min(1).max(1440).default(30)
     .description('Cookie 有效性检查间隔，单位：分钟。'),
   expiryNotify: Schema.boolean().default(true)
@@ -853,7 +878,7 @@ async function checkCookieValidity(ctx, config, state, options = {}) {
 // 短信登录与手动填写 Cookie 共用：必须验证有效才算成功，避免"页面已登录但 Cookie 无效"被误判。
 async function verifyCookieString(ctx, cookieString) {
   const cookie = String(cookieString || '').trim().replace(/^Cookie\s*:\s*/i, '').trim()
-  if (!cookie) return { valid: false, error: 'Cookie 为空' }
+  if (!cookie) return { valid: false, error: 'Cookie 为空（未从登录页取到有效 Cookie，或粘贴内容为空；可开启 debug 查看字段长度）' }
 
   const headers = {
     Accept: 'application/json, text/plain, */*',
@@ -943,10 +968,30 @@ async function notifyExpiry(ctx, config, state) {
 async function isLoggedIn(page) {
   try {
     const cookies = await page.cookies()
-    return cookies.some((cookie) => cookie.name === 'SUB')
+    // 微博登录中间态会先写入一个值为空的 SUB。只判断 Cookie 名会把这种状态误判为
+    // 已登录，进而拿空值生成 Cookie 串（buildCookieString 会过滤空值），最终报「Cookie 为空」。
+    return cookies.some((cookie) => (
+      cookie?.name === 'SUB' && String(cookie?.value ?? '').trim().length > 0
+    ))
   } catch {
     return false
   }
+}
+
+// 只在 debug 下打印关键字段长度，不打印 Cookie 值本身，便于定位「Cookie 为空」是哪一步造成的。
+function debugCookieFields(config, label, cookieString, cookies) {
+  if (!config?.debug) return
+  const fields = ['SUB', 'SUBP', 'ALF', 'XSRF-TOKEN', 'SSOLoginState']
+  const values = new Map((Array.isArray(cookies) ? cookies : [])
+    .filter((cookie) => cookie?.name)
+    .map((cookie) => [String(cookie.name), String(cookie.value ?? '')]))
+  const lengths = fields.map((name) => {
+    const fromCookieObject = values.get(name)
+    if (fromCookieObject != null) return `${name}=${fromCookieObject.length}`
+    const match = String(cookieString || '').match(new RegExp(`(?:^|;\\s*)${name}=([^;]*)`))
+    return `${name}=${match ? match[1].length : 0}`
+  })
+  logger.info(`${label}：Cookie 串长度 ${String(cookieString || '').length}，Cookie 对象 ${values.size} 条，关键字段长度 ${lengths.join(', ')}`)
 }
 
 // 清掉浏览器里残留的微博登录态（含跨域 SSO Cookie）。
@@ -1292,6 +1337,8 @@ async function startLogin(ctx, config, state, force = false) {
 
       if (serial !== state.loginSerial || !result) return null
 
+      debugCookieFields(config, '扫码登录取到的 Cookie', result.cookieString, result.cookies)
+
       // 与短信 / 手动填写一致：先实测刚拿到的 Cookie，有效才落库并标记成功
       const verification = await verifyCookieString(ctx, result.cookieString)
       if (!verification.valid) {
@@ -1516,6 +1563,8 @@ async function completeSmsLogin(ctx, config, state, code) {
     const cookieString = buildCookieString(cookies)
     closeSmsSession(state)
 
+    debugCookieFields(config, '短信登录取到的 Cookie', cookieString, cookies)
+
     // 页面显示已登录不等于 Cookie 可用（可能缺少 SUB / XSRF 等关键字段），保存前先实测
     const verification = await verifyCookieString(ctx, cookieString)
     if (!verification.valid) {
@@ -1687,6 +1736,20 @@ module.exports.apply = (ctx, config) => {
 
     server.get(`${API_PREFIX}/status`, async (koa) => {
       koa.body = getLoginPanelState(ctx, config, state)
+    })
+
+    // 设置页「插件日志」面板：返回最近日志及当前是否开启详细调试日志
+    server.get(`${API_PREFIX}/logs`, async (koa) => {
+      koa.body = {
+        logs: logHistory.slice(-LOG_HISTORY_LIMIT),
+        debug: Boolean(config.debug),
+        total: logHistory.length,
+      }
+    })
+
+    server.post(`${API_PREFIX}/logs/clear`, async (koa) => {
+      logHistory.length = 0
+      koa.body = { success: true }
     })
 
     server.post(`${API_PREFIX}/check`, async (koa) => {

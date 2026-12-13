@@ -1,5 +1,5 @@
 import { SchemaBase } from '@koishijs/client'
-import { defineComponent, h, onMounted, onUnmounted, ref } from 'vue'
+import { defineComponent, h, onMounted, onUnmounted, onUpdated, ref } from 'vue'
 
 const API_PREFIX = '/weibo-qq-broadcast/api'
 const LOGIN_SCHEMA_ROLE = 'weibo-qq-broadcast-login'
@@ -32,6 +32,18 @@ interface LoginPanelState {
   smsPending: boolean
 }
 
+interface LogEntry {
+  time: number
+  level: 'info' | 'warn' | 'error' | 'debug'
+  message: string
+}
+
+interface LogPanelState {
+  logs: LogEntry[]
+  debug: boolean
+  total: number
+}
+
 const requestApi = async <T>(path: string, method = 'GET', body?: Record<string, unknown>): Promise<T> => {
   const response = await fetch(`${API_PREFIX}${path}`, {
     method,
@@ -57,6 +69,10 @@ const formatTime = (value: number | null | undefined) => {
     hour12: false,
   }).format(new Date(value))
 }
+
+const formatClock = (value: number) => new Intl.DateTimeFormat('zh-CN', {
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+}).format(new Date(value))
 
 const styles = {
   card: 'background: var(--card-bg, #fff); border: 1px solid var(--border, #d0d7de); border-radius: 16px; padding: 16px; box-shadow: 0 4px 16px rgba(31, 35, 40, 0.06);',
@@ -85,6 +101,8 @@ const styles = {
   error: 'color: #cf222e;',
   smsRow: 'display: flex; gap: 8px; align-items: center; flex-wrap: wrap;',
   input: 'appearance: none; border: 1px solid var(--border, #d0d7de); background: var(--bg, #fff); color: var(--fg1, #1f2328); padding: 7px 10px; border-radius: 8px; font-size: 13px; min-width: 180px;',
+  logBox: 'max-height: 260px; overflow-y: auto; border: 1px solid var(--border, #d0d7de); border-radius: 8px; padding: 8px 10px; background: var(--bg2, rgba(127,127,127,0.06)); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.6;',
+  logRow: 'display: grid; grid-template-columns: 76px 44px minmax(0, 1fr); gap: 8px; padding: 2px 0; border-bottom: 1px solid rgba(127,127,127,0.12); word-break: break-all;',
 }
 
 const useLoginState = () => {
@@ -226,6 +244,89 @@ const useLoginState = () => {
 
   return { state, busy, smsBusy, manualBusy, manualResult, actionError, refresh, startLogin, check, clear, sendSms, loginWithSms, saveManualCookie }
 }
+
+const useLogState = () => {
+  const state = ref<LogPanelState>({ logs: [], debug: false, total: 0 })
+  const autoRefresh = ref(true)
+  const actionError = ref('')
+  let timer: number | null = null
+  let loading = false
+
+  const refresh = async () => {
+    if (loading) return
+    loading = true
+    try {
+      state.value = await requestApi<LogPanelState>('/logs')
+      actionError.value = ''
+    } catch (error) {
+      actionError.value = error instanceof Error ? error.message : String(error)
+    } finally {
+      loading = false
+    }
+  }
+
+  const clear = async () => {
+    try {
+      await requestApi('/logs/clear', 'POST')
+      await refresh()
+    } catch (error) {
+      actionError.value = error instanceof Error ? error.message : String(error)
+    }
+  }
+
+  onMounted(async () => {
+    await refresh()
+    timer = window.setInterval(() => {
+      if (autoRefresh.value) void refresh()
+    }, 2000)
+  })
+
+  onUnmounted(() => {
+    if (timer !== null) window.clearInterval(timer)
+  })
+
+  return { state, autoRefresh, actionError, refresh, clear }
+}
+
+const LogCard = defineComponent({
+  name: 'WeiboQqBroadcastLogCard',
+  setup() {
+    const { state, autoRefresh, actionError, refresh, clear } = useLogState()
+    const listRef = ref<HTMLElement | null>(null)
+    onUpdated(() => {
+      if (listRef.value) listRef.value.scrollTop = listRef.value.scrollHeight
+    })
+    const levelColor = (level: LogEntry['level']) => level === 'error'
+      ? '#cf222e'
+      : level === 'warn' ? '#9a6700' : level === 'debug' ? '#8250df' : '#57606a'
+
+    return () => h('div', { style: styles.embedCard }, [
+      h('div', { style: styles.title }, '插件日志'),
+      h('div', { style: styles.hint }, state.value.debug
+        ? '详细调试日志已开启：Cookie 字段长度、二维码提取与登录流程信息都会显示在这里。'
+        : '当前只显示常规日志。需要 Cookie 字段长度等排障信息时，请在「高级设置」中开启「是否输出详细调试日志」。'),
+      h('div', { ref: listRef, style: styles.logBox }, state.value.logs.length
+        ? state.value.logs.map((entry) => h('div', { style: styles.logRow }, [
+            h('span', { style: 'color: var(--fg2, #57606a);' }, formatClock(entry.time)),
+            h('span', { style: `color: ${levelColor(entry.level)}; font-weight: 700;` }, entry.level.toUpperCase()),
+            h('span', null, entry.message),
+          ]))
+        : h('div', { style: styles.placeholder }, '暂无日志。登录、Cookie 检查与播报过程中的信息会显示在这里。')),
+      h('div', { style: styles.buttons }, [
+        h('button', {
+          style: styles.button,
+          onClick: () => { autoRefresh.value = !autoRefresh.value },
+        }, autoRefresh.value ? '暂停自动刷新' : '继续自动刷新'),
+        h('button', { style: styles.button, onClick: () => void refresh() }, '立即刷新'),
+        h('button', { style: `${styles.button} ${styles.danger}`, onClick: () => void clear() }, '清空日志'),
+        h('span', { style: styles.hint }, `共 ${state.value.total} 条，显示最近 ${state.value.logs.length} 条`),
+      ]),
+      actionError.value
+        ? h('div', { style: `${styles.info};${styles.error}` }, `日志读取失败：${actionError.value}`)
+        : null,
+    ])
+  },
+})
 
 const LoginPanelCard = defineComponent({
   name: 'WeiboQqBroadcastLoginCard',
@@ -382,7 +483,7 @@ const LoginPanelCard = defineComponent({
         h('div', { style: styles.tabs }, [
           tabButton('qr', '扫码登录'),
           tabButton('sms', '短信登录'),
-          tabButton('manual', '手动 Cookie'),
+          tabButton('manual', '手动填写 Cookie'),
         ]),
         activeTab.value === 'qr' ? qrPanel : activeTab.value === 'sms' ? smsPanel : manualPanel,
         h('div', { style: styles.buttons }, [
@@ -422,10 +523,11 @@ const LoginConfigPanel = defineComponent({
       extra: props.extra,
     }, {
       title: () => '微博 Cookie 登录',
-      desc: () => '扫码登录、短信登录、手动 Cookie 三种方式集中在此。登录后自动验证有效性并保存，失效时会通知配置的群/频道与管理员。',
+      desc: () => '扫码登录、短信验证码登录、手动填写 Cookie 三种方式集中在此，下方「插件日志」可查看登录与播报记录。失效时会通知配置的群/频道与管理员。',
       control: () => null,
-      collapse: () => h('div', { style: 'margin-top: 12px;' }, [
+      collapse: () => h('div', { style: 'display: grid; gap: 12px; margin-top: 12px;' }, [
         h(LoginPanelCard, { embedded: true }),
+        h(LogCard),
       ]),
     })
   },
