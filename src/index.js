@@ -817,6 +817,24 @@ function normalizeProfile(user) {
   return { screenName: screenName || null, uid: uid || null, avatarUrl: avatarUrl || null }
 }
 
+// 从 /api/config 的 payload 判定登录态并尽力提取用户信息。
+// 微博该接口在登录时只保证 data.login === true，并不总是返回 data.user（有时只有 data.uid），
+// 因此有效性只能以 login 为准；用户信息拿不到就置空，绝不能据此判定 Cookie 无效。
+function readLoginPayload(payload) {
+  const data = payload?.data || {}
+  const valid = data.login === true
+  let profile = null
+  if (data.user) {
+    profile = normalizeProfile(data.user)
+  }
+  if (!profile) {
+    // 兼容只返回 uid 的情况：至少让面板能显示一个账号标识
+    const uid = String(data.uid ?? data.user_id ?? data.id ?? '').trim()
+    if (uid) profile = { screenName: null, uid, avatarUrl: null }
+  }
+  return { valid, profile }
+}
+
 async function loadCookieRecord(ctx) {
   try {
     const rows = await ctx.database.get(COOKIE_TABLE, 'default')
@@ -871,11 +889,11 @@ async function checkCookieValidity(ctx, config, state, options = {}) {
       timeout: 15000,
     })
     const payload = parseLooseJson(response.data)
-    const valid = payload?.data?.login === true && Boolean(payload?.data?.user)
+    const { valid, profile } = readLoginPayload(payload)
 
     state.validity = valid ? 'valid' : 'invalid'
     state.cookieStatusText = valid ? '有效' : '已失效，请重新扫码登录'
-    state.profile = valid ? normalizeProfile(payload.data.user) : null
+    state.profile = profile
     state.lastError = null
   } catch (error) {
     const status = error?.response?.status
@@ -928,11 +946,11 @@ async function verifyCookieString(ctx, cookieString) {
       timeout: 15000,
     })
     const payload = parseLooseJson(response.data)
-    const valid = payload?.data?.login === true && Boolean(payload?.data?.user)
+    const { valid, profile } = readLoginPayload(payload)
     return {
       valid,
-      profile: valid ? normalizeProfile(payload.data.user) : null,
-      error: valid ? null : (payload?.data?.login === true ? '未获取到用户信息' : '微博未识别该登录态，Cookie 可能已失效或不完整'),
+      profile,
+      error: valid ? null : '微博未识别该登录态，Cookie 可能已失效或不完整',
     }
   } catch (error) {
     const status = error?.response?.status
