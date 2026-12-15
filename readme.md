@@ -10,6 +10,8 @@ GitHub 仓库：https://github.com/sxedward/sxedward-koishi-plugin-weibo-qq-broa
 - `@koishijs/plugin-adapter-qq` 的 `qq` 平台：QQ 官方群机器人，目标 ID 是 `group_openid`，不是传统 QQ 群号。
 - `@koishijs/plugin-adapter-qq` 的 `qqguild` 平台：QQ 频道机器人，目标 ID 是子频道 ID。
 
+> **重要：官方 QQ 机器人一律填 OpenID，不是 QQ 号 / QQ 群号。** 本插件只面向官方机器人（`qq` / `qqguild`），不读取 OneBot 的数字 QQ 号。订阅目标、管理员和机器人 ID 都必须用 Koishi 的 `inspect` 指令在官方机器人处取得的 ID；把 QQ 号或 QQ 群号填进去会无法推送。详见「[官方 QQ 机器人的 ID 怎么填](#官方-qq-机器人的-id-怎么填)」。
+
 ## 参考项目
 
 实现思路参考了以下 GitHub 项目：
@@ -68,7 +70,7 @@ GitHub 仓库：https://github.com/sxedward/sxedward-koishi-plugin-weibo-qq-broa
 
 ## 控制台扫码登录
 
-启用插件后，打开 Koishi 控制台的「插件配置」，找到本插件。配置页顶部会出现「微博 Cookie 登录」面板。**扫码登录、短信登录、手动 Cookie 三种方式整合在同一个卡片里，用顶部标签页切换**；卡片顶部集中显示 Cookie 状态、当前账号、来源和更新时间。
+启用插件后，打开 Koishi 控制台的「插件配置」，找到本插件。配置页顶部会出现「微博 Cookie 登录」面板。**登录入口整合在同一个卡片里**：顶部两个标签为「扫码登录」和「短信登录 / 手动 Cookie」，手动填写 Cookie 作为一块常驻区域放在短信登录下方，无需切第三个标签；卡片顶部集中显示 OpenID 填写提示、Cookie 状态、当前账号、来源和更新时间。
 
 扫码登录步骤：
 
@@ -84,7 +86,7 @@ GitHub 仓库：https://github.com/sxedward/sxedward-koishi-plugin-weibo-qq-broa
 - `立即检查`：手动触发一次 Cookie 有效性检测。
 - `清除 Cookie`：删除已保存的 Cookie。
 
-Cookie 状态判断使用 `https://m.weibo.cn/api/config`，以 `data.login === true` 且存在用户信息为有效依据。检测不到有效登录态时显示「已失效」。
+Cookie 状态判断使用 `https://m.weibo.cn/api/config`，以 `data.login === true` 为有效依据（用户信息能取到就显示账号昵称，取不到也不影响有效性——微博该接口有时只返回 `uid`）。检测不到有效登录态时显示「已失效」。
 
 三种登录方式拿到的 Cookie 在保存前都会**实测有效性**：只有验证有效才保存，无效会提示原因且不会覆盖已有的有效 Cookie。
 
@@ -110,7 +112,7 @@ Cookie 状态判断使用 `https://m.weibo.cn/api/config`，以 `data.login === 
 
 ## 手动填写 Cookie
 
-在登录面板的「手动 Cookie」标签页粘贴 weibo.com 的完整 Cookie，点击「验证并保存」：
+在登录面板「短信登录 / 手动 Cookie」标签页下方的「手动填写 Cookie」区域粘贴 weibo.com 的完整 Cookie，点击「验证并保存」：
 
 - 插件会立即请求微博接口验证，只有验证有效才保存，并显示对应账号昵称。
 - 验证无效会提示具体原因（如 Cookie 已失效、不完整），不会覆盖已保存的有效 Cookie。
@@ -192,6 +194,8 @@ plugins:
         skipForward: false
 ```
 
+其中 `channels` 的 `YOUR_GROUP_OPENID` 用 `@机器人 inspect` 返回的 **Guild ID（群 OpenID）** 替换——是那串字母数字，不是 QQ 群号；`adminUsers` 填 User ID，`selfId` 填 Self ID（AppID），详见「[官方 QQ 机器人的 ID 怎么填](#官方-qq-机器人的-id-怎么填)」。
+
 如果要推送到 QQ 频道，把 `platform` 改为 `qqguild`，`channels` 填子频道 ID。也可以在单个订阅里覆盖全局 `platform` 和 `selfId`，实现多个机器人、多个平台混合推送。
 
 ## 配置项说明
@@ -200,7 +204,7 @@ plugins:
 
 | 配置项 | 说明 |
 | --- | --- |
-| `subscriptions` | 订阅列表。必填项 `uid`、`channels`；可选 `name`、`keywords`、`blockwords`、`skipForward`，以及覆盖全局的 `platform` / `selfId` / `showLink` / `sendImages` / `maxImages` / `mentionAll` / `screenshot`（留空即用全局值）。 |
+| `subscriptions` | 订阅列表。必填项 `uid`（微博 UID）、`channels`（**群 OpenID**，不是 QQ 群号）；可选 `name`、`keywords`、`blockwords`、`skipForward`，以及覆盖全局的 `platform` / `selfId` / `showLink` / `sendImages` / `maxImages` / `mentionAll` / `screenshot`（留空即用全局值）。 |
 | `updateInterval` | 轮询间隔，单位分钟，范围 1 到 1440，默认 5。 |
 
 *推送内容*
@@ -219,11 +223,11 @@ plugins:
 
 | 配置项 | 说明 |
 | --- | --- |
-| `cookie` | 手动 Cookie（兼容旧配置，可选）。仅当未通过登录面板登录时才使用；登录面板（扫码 / 短信 / 手动验证）保存的 Cookie 优先于此项，不会被它覆盖。推荐直接在登录面板的「手动 Cookie」标签页粘贴并验证。 |
+| `cookie` | 手动 Cookie（兼容旧配置，可选）。仅当未通过登录面板登录时才使用；登录面板（扫码 / 短信 / 手动验证）保存的 Cookie 优先于此项，不会被它覆盖。推荐直接在登录面板的「手动填写 Cookie」区域粘贴并验证。 |
 | `cookieCheckInterval` | Cookie 有效性检查间隔，单位分钟，默认 30。 |
 | `expiryNotify` | Cookie 失效时是否发送通知。 |
 | `expiryNotifyChannels` | 失效通知目标。留空则通知所有订阅的群/频道。 |
-| `adminUsers` | 额外私聊通知的用户 ID / openid 列表。 |
+| `adminUsers` | 额外私聊通知的管理员列表，填 inspect 的用户 OpenID（User ID），不是 QQ 号。 |
 | `expiryNoticeText` | 自定义失效通知文本。 |
 | `expiryNotifyCooldown` | Cookie 持续失效时重复提醒的最小间隔，单位分钟，默认 720。 |
 
@@ -232,7 +236,7 @@ plugins:
 | 配置项 | 说明 |
 | --- | --- |
 | `platform` | 默认平台，`qq` 或 `qqguild`。 |
-| `selfId` | 默认机器人 ID。留空则自动选择该平台下第一个在线 Bot。 |
+| `selfId` | 默认机器人 ID，填 inspect 的 Self ID（AppID），不是机器人 QQ 号。留空则自动选择该平台下第一个在线 Bot。 |
 | `apiMode` | 抓取接口：`pc`（默认，支持粉丝可见/超话长文，需登录）、`auto`（PC 失败回退移动端）、`mobile`（旧移动端接口）。 |
 | `expandLongText` | 是否自动展开长微博全文，默认开启。 |
 | `debug` | 是否输出详细调试日志。 |
@@ -246,12 +250,33 @@ plugins:
 | `weiboqq.refresh` | 2 | 立即按正常去重逻辑检查一次更新。 |
 | `weiboqq.test` | 2 | 强制把每个订阅的最新一条微博推送到目标，用于调试，不改变去重状态。 |
 
+## 官方 QQ 机器人的 ID 怎么填
+
+**一句话：全部填 OpenID，不要填 QQ 号，也不要填 QQ 群号。** 官方机器人（adapter-qq）与 OneBot/NapCat 是两套不同的用户与群身份体系：同一个 QQ 号在 `onebot` 和 `qq` 平台下是两条独立记录，QQ 号在官方平台这边认不出来。
+
+在**官方机器人**所在群里 `@机器人 inspect`（需安装 `inspect` 插件），把返回的字段按下表填入设置页：
+
+| inspect 字段 | 填到哪个配置项 | 说明 |
+| --- | --- | --- |
+| `Guild ID`（即 `group_openid` / 群 OpenID） | 订阅项 `channels`、`expiryNotifyChannels` | 一串字母数字，**不是** QQ 群号。qq 平台下 Channel ID 与 Guild ID 相同，填一个即可 |
+| `User ID`（用户 OpenID） | `adminUsers`（管理员，多行填写） | **不是** QQ 号 |
+| `Self ID`（即 AppID） | 高级设置 `selfId`（机器人 ID） | 开放平台「开发设置」里的 AppID，**不是**机器人 QQ 号；也可以留空自动选择在线 Bot |
+| `Platform` | 高级设置 `platform` | 官方群机器人为 `qq`，频道机器人为 `qqguild` |
+
+要点：
+
+- 这些 ID 因机器人而异，**在 NapCat / OneBot 那边拿到的 QQ 号、QQ 群号在这里无效**。
+- `selfId` 留空时插件会自动选用该平台下第一个在线 Bot，只有一个机器人时推荐留空。
+- 若 `@机器人 inspect` 没有返回，先确认官方机器人在群里、且你 @ 了它（官方群机器人默认只处理 @ 它的消息）。
+- 填错时典型现象：管理命令正常但推送失败，日志出现「未找到在线机器人」或发送失败。设置页顶部的提示和日志面板可辅助核对。
+
 ## QQ 官方机器人注意事项
 
-- QQ 官方群机器人使用的是 `group_openid`，不是 QQ 群号。可从机器人收到群消息时的事件中获取。
-- QQ 官方机器人发送主动消息受官方平台规则和频率限制约束。推送失败时请查看 Koishi 控制台日志，确认是否被平台限流。
+- QQ 官方群机器人使用的是 `group_openid`（OpenID），不是 QQ 群号。用 `inspect` 在官方机器人处获取，见上一节。
+- 官方机器人默认只处理群里 `@它` 的消息；管理指令需要 @ 机器人，且执行者要有足够的 Koishi 权限（`authority`，与 QQ 群里的头衔无关，需在 Koishi 数据库或 `changeauth` 类插件中授予）。
+- QQ 官方机器人发送主动消息受官方平台规则和频率限制约束（认证 Bot 60 条/分、未认证 30 条/分，单群每天上限 1000 条）。推送失败时请查看 Koishi 控制台日志里的完整错误（含 `code` / `retcode`），确认是否被限流或超出回复次数。
 - 微博接口属于非官方公开接口，字段和访问策略可能变化。出现 `ok != 1`、418 或内容为空时，可尝试重新扫码登录或增大轮询间隔。
-- 扫码登录依赖 Puppeteer。服务器无图形环境也可使用，二维码会直接显示在 Koishi 控制台。
+- 扫码登录依赖 Puppeteer。服务器无图形环境也可使用，二维码会直接显示在 Koishi 控制台。若长时间提取不到二维码，多为微博登录页改版或风控拦截，可开启 `debug: true` 查看页面诊断，或改用短信登录。
 - Cookie 和登录态属于敏感信息，仅保存在 Koishi 数据库中，请勿把导出的数据库或配置提交到公开仓库。
 - 本插件仅供学习和个人使用，请遵守微博和 QQ 平台的相关协议，控制轮询频率。
 

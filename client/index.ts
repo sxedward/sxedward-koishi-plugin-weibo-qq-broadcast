@@ -106,6 +106,7 @@ const styles = {
   subTitle: 'font-size: 13px; font-weight: 700; color: var(--fg1, #1f2328);',
   logBox: 'max-height: 260px; overflow-y: auto; border: 1px solid var(--border, #d0d7de); border-radius: 8px; padding: 8px 10px; background: var(--bg2, rgba(127,127,127,0.06)); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.6;',
   logRow: 'display: grid; grid-template-columns: 76px 44px minmax(0, 1fr); gap: 8px; padding: 2px 0; border-bottom: 1px solid rgba(127,127,127,0.12); word-break: break-all;',
+  notice: 'font-size: 12px; line-height: 1.7; color: #0550ae; background: rgba(9,105,218,0.08); border: 1px solid rgba(9,105,218,0.25); border-radius: 8px; padding: 8px 10px;',
 }
 
 const useLoginState = () => {
@@ -489,6 +490,8 @@ const LoginPanelCard = defineComponent({
             title: '若此处版本低于实际安装版本，说明浏览器缓存了旧界面，请强制刷新（Ctrl+F5）后重试',
           }, `v${current?.version || '?'}`),
         ]),
+        h('div', { style: styles.notice },
+          '官方 QQ 机器人请用 inspect 取得的 OpenID 填配置项：订阅 channels = 群 OpenID（Guild ID）、管理员 = 用户 OpenID（User ID）、机器人 ID = Self ID（AppID）。这些都不是 QQ 号或 QQ 群号，填错会无法推送。'),
         statusBar,
         current?.lastError
           ? h('div', { style: `${styles.info};${styles.error}` }, `错误：${current.lastError}`)
@@ -540,7 +543,7 @@ const LoginConfigPanel = defineComponent({
       extra: props.extra,
     }, {
       title: () => '微博 Cookie 登录',
-      desc: () => '扫码登录、短信验证码登录、手动填写 Cookie 三种方式集中在此，下方「插件日志」可查看登录与播报记录。失效时会通知配置的群/频道与管理员。',
+      desc: () => '扫码登录、短信验证码登录、手动填写 Cookie 三种方式集中在此，下方「插件日志」可查看登录与播报记录。官方 QQ 机器人的订阅目标、管理员、机器人 ID 请填 inspect 返回的 OpenID（Guild ID / User ID / Self ID），不是 QQ 号或 QQ 群号。失效时会通知配置的群/频道与管理员。',
       control: () => null,
       collapse: () => h('div', { style: 'display: grid; gap: 12px; margin-top: 12px;' }, [
         h(LoginPanelCard, { embedded: true }),

@@ -58,6 +58,26 @@ const COOKIE_TABLE = 'weibo_qq_broadcast_cookie'
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
 
+// 微博登录页接入了有盾 / wbBotDetector 风控，Puppeteer 默认特征（HeadlessChrome UA、
+// navigator.webdriver=true、无 plugins/languages）容易被判为自动化，导致二维码不渲染或弹验证码。
+// 打开登录相关页面前统一设置：真实 UA + 桌面视口 + 抹掉常见自动化标记。
+async function prepareLoginPage(page) {
+  try {
+    await page.setUserAgent(UA)
+  } catch {}
+  try {
+    await page.setViewport({ width: 1280, height: 900, deviceScaleFactor: 1 })
+  } catch {}
+  try {
+    await page.evaluateOnNewDocument(() => {
+      Object.defineProperty(navigator, 'webdriver', { get: () => undefined })
+      Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN', 'zh', 'en'] })
+      Object.defineProperty(navigator, 'platform', { get: () => 'Win32' })
+      if (!window.chrome) window.chrome = {}
+    })
+  } catch {}
+}
+
 module.exports.name = name
 module.exports.inject = {
   required: ['http', 'database'],
@@ -79,7 +99,7 @@ const SubscriptionSchema = Schema.object({
 
   channels: Schema.array(Schema.string())
     .role('table')
-    .description('接收推送的目标列表。qq 平台填 group_openid，qqguild 平台填频道 ID。'),
+    .description('接收推送的目标列表。官方 QQ 机器人请填 inspect 返回的群 OpenID（Guild ID，一串字母数字），不是 QQ 号也不是 QQ 群号；qqguild 平台填子频道 ID。'),
 
   keywords: Schema.array(Schema.string())
     .default([])
@@ -97,7 +117,7 @@ const SubscriptionSchema = Schema.object({
     .description('覆盖全局：该订阅使用的平台，留空则用全局设置。'),
 
   selfId: Schema.string()
-    .description('覆盖全局：该订阅使用的机器人 ID，留空则用全局设置或自动选择。'),
+    .description('覆盖全局：机器人 ID，填 inspect 的 Self ID（即 AppID），不是机器人 QQ 号；留空则用全局设置或自动选择。'),
 
   showLink: Schema.boolean()
     .description('覆盖全局：是否附带原微博链接。'),
@@ -152,9 +172,9 @@ const CookieGroup = Schema.object({
   expiryNotify: Schema.boolean().default(true)
     .description('Cookie 失效时是否发送通知。'),
   expiryNotifyChannels: Schema.array(Schema.string()).default([])
-    .description('Cookie 失效通知目标。留空则通知所有订阅的频道/群。'),
+    .description('Cookie 失效通知目标，填群 OpenID（不是 QQ 群号）。留空则通知所有订阅的频道/群。'),
   adminUsers: Schema.array(Schema.string()).default([])
-    .description('Cookie 失效时额外私聊通知的用户 ID / openid 列表。'),
+    .description('Cookie 失效时额外私聊通知的管理员列表，填 inspect 返回的用户 OpenID（User ID），不是 QQ 号。'),
   expiryNoticeText: Schema.string().role('textarea').default('')
     .description('自定义失效通知文本。留空则使用内置文本。'),
   expiryNotifyCooldown: Schema.number().min(1).max(10080).default(720)
@@ -163,9 +183,9 @@ const CookieGroup = Schema.object({
 
 const AdvancedGroup = Schema.object({
   platform: Schema.union(['qq', 'qqguild']).default('qq')
-    .description('默认推送平台。qq = QQ 官方群机器人（填 group_openid）；qqguild = QQ 频道机器人（填频道 ID）。'),
+    .description('默认推送平台。qq = QQ 官方群机器人（目标填 inspect 的群 OpenID / Guild ID，不是 QQ 群号）；qqguild = QQ 频道机器人（填频道 ID）。'),
   selfId: Schema.string().default('')
-    .description('默认机器人 ID。留空则自动选择该平台下第一个在线 Bot。'),
+    .description('默认机器人 ID，填 inspect 的 Self ID（AppID），不是机器人 QQ 号；留空则自动选择该平台下第一个在线 Bot。'),
   apiMode: Schema.union(['pc', 'mobile', 'auto']).default('pc')
     .description('微博接口：pc = PC 网页 ajax 接口（推荐，可播报粉丝可见微博与超话长文）；mobile = 旧移动端接口；auto = 先 PC 失败再回退移动端。'),
   expandLongText: Schema.boolean().default(true)
@@ -738,6 +758,27 @@ function resolveBot(ctx, config, sub, channelId) {
   return candidates[0]
 }
 
+// QQ adapter 抛出的错误未必有 message（ KoishiError 常把信息放在 data / response 里），
+// 之前只取 error.message 导致日志出现「失败：」后空白，无法定位。这里把所有常见字段拼出来。
+function formatSendError(error) {
+  if (!error) return '未知错误'
+  if (typeof error === 'string') return error
+  const parts = []
+  if (error.message) parts.push(String(error.message))
+  const code = error.code ?? error.data?.code ?? error.response?.data?.code
+  if (code != null && !parts.some((p) => p.includes(String(code)))) parts.push(`code=${code}`)
+  const retcode = error.data?.retcode ?? error.response?.data?.retcode
+  if (retcode != null) parts.push(`retcode=${retcode}`)
+  const apiMessage = error.data?.message ?? error.response?.data?.message
+  if (apiMessage && !parts.some((p) => p.includes(String(apiMessage)))) parts.push(String(apiMessage))
+  try {
+    const json = JSON.stringify(error.data ?? error.response?.data ?? {})
+    if (json && json !== '{}' && !parts.some((p) => p.includes(json))) parts.push(json)
+  } catch {}
+  if (!parts.length && error.name) parts.push(`Error: ${error.name}`)
+  return parts.join(' | ') || '未知错误'
+}
+
 async function broadcast(ctx, config, state, sub, post) {
   const mid = getMid(post)
 
@@ -758,7 +799,8 @@ async function broadcast(ctx, config, state, sub, post) {
         logger.info(`已推送 ${mid} -> ${bot.platform}:${bot.selfId} / ${channelId}`)
       }
     } catch (error) {
-      logger.warn(`推送微博 ${mid} 到 ${channelId} 失败：${error.message}`)
+      logger.warn(`推送微博 ${mid} 到 ${channelId} 失败：${formatSendError(error)}`)
+      if (config.debug && error?.stack) logger.warn(`推送错误堆栈：${error.stack}`)
     }
   }
 }
@@ -1108,21 +1150,40 @@ async function clickQrTabIfNeeded(page) {
 // 2. 按新版 DOM 特征定位（扫描二维码登录标题 + 固定尺寸容器 + 正方形 img）；
 // 3. 旧版选择器兜底，兼容尚未改版的登录页。
 async function getQrElement(page) {
-  // 1) 直接在页面里找新版二维码图片并打标记
+  // 新版登录页（passport.weibo.com -> /sso/signin，h5.sinaimg.cn/m/login）的二维码来自
+  // /sso/v2/qrcode/image，src 是远程图 https://v2.qr.weibo.cn/inf/gen?...&output_type=img，
+  // 由 JS 异步写入，既不是 data:image，class / alt 里也没有 qr 字样。
+  // 因此按 src 特征优先精确定位，再退回 data:image，最后才是文案容器 + 几何兜底。
   const found = await page.evaluate(() => {
+    const isRemoteQr = (src) => /v2\.qr\.weibo\.cn|inf\/gen|output_type=img|qrcode/i.test(src || '')
+    const visible = (el) => {
+      const box = el.getBoundingClientRect()
+      return box.width >= 80 && box.height >= 80
+    }
+    const imgs = Array.from(document.querySelectorAll('img'))
+    // 1) 当前新版：远程二维码图
+    const remote = imgs.find((el) => isRemoteQr(el.getAttribute('src') || '') && visible(el))
+    if (remote) {
+      remote.setAttribute('data-weibo-qq-broadcast-qr', 'new')
+      return 'remote'
+    }
+    // 2) 上一版：内嵌 data:image
+    const inline = imgs.find((el) => /^data:image\//i.test(el.getAttribute('src') || '') && visible(el))
+    if (inline) {
+      inline.setAttribute('data-weibo-qq-broadcast-qr', 'new')
+      return 'inline'
+    }
+    // 3) 更早版本：含二维码文案的容器里的第一张可见图片
     const texts = ['扫描二维码登录', '打开微博手机APP', '扫一扫', 'Scan QR Code']
     const containers = Array.from(document.querySelectorAll('div, section, article, form, main'))
     for (const container of containers) {
       const inner = container.innerText || ''
       if (!texts.some((text) => inner.includes(text))) continue
-      // 新版：容器内是 <img class="w-full h-full" src="data:image/...">
-      let target = container.querySelector('img[src^="data:image"]')
-      if (!target) target = container.querySelector('img, canvas, [class*="qrcode"], [class*="qr"]')
-      if (!target || target.tagName === 'svg') continue
-      const box = target.getBoundingClientRect()
-      if (box.width < 100 || box.height < 100) continue
+      const target = Array.from(container.querySelectorAll('img, canvas'))
+        .find((el) => el.tagName !== 'svg' && visible(el))
+      if (!target) continue
       target.setAttribute('data-weibo-qq-broadcast-qr', 'new')
-      return 'new'
+      return 'container'
     }
     return false
   }).catch(() => false)
@@ -1165,7 +1226,7 @@ async function getQrElement(page) {
   return null
 }
 
-async function captureQrFromPage(page, timeout = 1500, config = {}) {
+async function captureQrFromPage(page, timeout = 1500, config = {}, ctx = null) {
   try {
     const start = Date.now()
     let element = null
@@ -1176,14 +1237,38 @@ async function captureQrFromPage(page, timeout = 1500, config = {}) {
     }
     if (!element) return { detected: false, dataUrl: null }
 
-    // 新版 img 的 src 本身就是接口返回的 base64 图片，直接拿比截图更可靠：
-    // 截图可能截到「已失效 / 请刷新」遮罩层，导致用户扫了一个已经过期的码。
+    // 优先取原始图片，而不是对页面截图：二维码过期时微博会在上面盖一层「已失效/请刷新」遮罩，
+    // 截图会把遮罩一起截进去，用户扫到的是废码。
     const src = await element.evaluate((el) => el.getAttribute('src') || '').catch(() => '')
     if (src && /^data:image\//i.test(src)) {
       if (config.debug) logger.info('从微博登录页直接读取到二维码图片数据')
       return { detected: true, dataUrl: src }
     }
 
+    // 当前新版：src 是 v2.qr.weibo.cn 的远程图，下载后转成 dataUrl 返回给前端。
+    // 用 ctx.http（服务端请求）而不是浏览器 fetch，避免跨域与风控拦截。
+    if (src && /^https?:\/\//i.test(src) && ctx?.http) {
+      try {
+        const response = await ctx.http(src, {
+          method: 'GET',
+          responseType: 'arraybuffer',
+          timeout: 20000,
+          headers: { 'User-Agent': UA, Referer: 'https://passport.weibo.com/' },
+        })
+        const bytes = response?.data
+        if (bytes && (bytes.byteLength ?? bytes.length ?? 0) > 0) {
+          const contentType = String(response.headers?.get?.('content-type') || 'image/png')
+          const mime = contentType.startsWith('image/') ? contentType.split(';')[0] : 'image/png'
+          const dataUrl = `data:${mime};base64,${Buffer.from(bytes).toString('base64')}`
+          if (config.debug) logger.info(`已下载新版二维码图片（${mime}，${bytes.byteLength ?? bytes.length} 字节）`)
+          return { detected: true, dataUrl }
+        }
+      } catch (error) {
+        if (config.debug) logger.warn(`下载远程二维码失败，改用截图：${error.message}`)
+      }
+    }
+
+    // 兜底：对元素截图（可能含遮罩，但至少能显示）
     const base64 = await element.screenshot({ encoding: 'base64' })
     return { detected: true, dataUrl: `data:image/png;base64,${String(base64)}` }
   } catch (error) {
@@ -1253,6 +1338,7 @@ async function loginWithQr(ctx, config, state, options = {}) {
   }
 
   const page = await ctx.puppeteer.page()
+  await prepareLoginPage(page)
   try {
     await options.onPageCreated?.(page)
     await page.goto(LOGIN_URL, { waitUntil: 'networkidle2', timeout: 120000 })
@@ -1272,19 +1358,19 @@ async function loginWithQr(ctx, config, state, options = {}) {
 
     // 桌面视口下二维码组件会自动渲染；移动端布局才需要点「扫码登录」入口。
     // 先尝试一次，避免对已渲染的页面做多余点击。
-    let qr = await captureQrFromPage(page, 3000, config)
+    let qr = await captureQrFromPage(page, 3000, config, ctx)
     for (let i = 0; i < 3 && !qr.detected; i++) {
       if (options.shouldAbort?.()) return null
       // 不要在没拿到二维码时因残留登录态提前退出——那会让前端二维码一直是空的。
       // 残留登录态已在上方清理；这里只把 isLoggedIn 作为"已扫码完成"的兜底判断，
       // 且即便如此也先尝试抓一次二维码供前端展示。
       if (await isLoggedIn(page)) {
-        qr = await captureQrFromPage(page, 3000, config)
+        qr = await captureQrFromPage(page, 3000, config, ctx)
         if (qr.detected) break
       }
       await clickQrTabIfNeeded(page)
       await wait(1200)
-      qr = await captureQrFromPage(page, 5000, config)
+      qr = await captureQrFromPage(page, 5000, config, ctx)
     }
 
     if (await isLoggedIn(page)) {
@@ -1294,7 +1380,7 @@ async function loginWithQr(ctx, config, state, options = {}) {
       return await collectLoginCookies(page, config)
     }
 
-    if (!qr?.detected) qr = await captureQrFromPage(page, 15000, config)
+    if (!qr?.detected) qr = await captureQrFromPage(page, 15000, config, ctx)
     if (!qr?.detected) {
       if (config.debug) {
         const hint = await page.evaluate(() => ({
@@ -1339,6 +1425,7 @@ async function renewCookies(ctx, cookies) {
   }
 
   const page = await ctx.puppeteer.page()
+  await prepareLoginPage(page)
   try {
     const validCookies = (cookies || []).filter((cookie) => cookie?.name && cookie?.value && cookie?.domain)
     if (validCookies.length) await page.setCookie(...validCookies)
@@ -1566,6 +1653,7 @@ async function startSmsLogin(ctx, config, state, phone) {
 
   closeSmsSession(state)
   const page = await ctx.puppeteer.page()
+  await prepareLoginPage(page)
   state.smsSession = { page, phone: normalizedPhone, createdAt: Date.now(), codeSent: false }
 
   try {

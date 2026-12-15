@@ -1,5 +1,12 @@
 # 更新日志
 
+## 1.5.8 (2026-12-15)
+
+- **修复扫码登录提取不到二维码**：微博登录页再次改版（`passport.weibo.com` 跳转到 `/sso/signin` 的全新 Vue SPA），二维码图片由 `/sso/v2/qrcode/image` 异步写入，`src` 变成远程图 `https://v2.qr.weibo.cn/inf/gen?...`，不再是内嵌 `data:image`，旧识别规则因此匹配不到。现按 `src` 特征（含 `qr.weibo.cn` / `inf/gen` / `output_type=img`）精确定位，并通过服务端 HTTP 下载原图转 `dataUrl` 返回，避免截图截到二维码失效时覆盖的「已失效/请刷新」遮罩层；保留 `data:image` 与文案容器 + 几何兜底。
+- **增强登录页反风控**：新版登录页加载了有盾 / `wbBotDetector`，Puppeteer 默认特征易被判为自动化导致二维码不渲染。打开登录相关页面前统一设置真实桌面 UA、1280×900 视口，并抹掉 `navigator.webdriver` 等自动化标记；扫码、Cookie 续期、短信登录三条链路均生效。
+- **修复推送失败日志为空白**：`broadcast` 此前只打印 `error.message`，而 QQ adapter 的错误常把信息放在 `data` / `response.data` 里、message 为空，导致日志只有「失败：」没有原因。现新增 `formatSendError()` 汇总 message、code、retcode、接口返回体等信息；开启 `debug` 还会打印错误堆栈，便于定位限流 / 权限 / 消息格式问题。
+- **三处写明官方 QQ 机器人填 OpenID**：GitHub README、npm 包说明（同一份 `readme.md`，新增「官方 QQ 机器人的 ID 怎么填」小节与对照表）、插件设置界面（登录卡片顶部提示 + 配置字段说明）均明确：订阅 `channels` = 群 OpenID（Guild ID）、`adminUsers` = 用户 OpenID（User ID）、`selfId` = Self ID（AppID），用 `@机器人 inspect` 获取，**不是 QQ 号也不是 QQ 群号**。
+
 ## 1.5.7 (2026-12-14)
 
 - **修复扫码 / 手动 Cookie 报「未获取到用户信息」导致无法登录**：微博 `/api/config` 在登录时只保证返回 `data.login === true`，不再总是带 `data.user`（有时只有 `data.uid`）。此前把「存在 `user` 字段」当成 Cookie 有效的必要条件，导致明明已登录却判为无效。现有效性只以 `login === true` 为准；用户信息优先取 `data.user`，缺失时退而取 `data.uid` 等字段，取不到也不影响有效性判定。扫码与手动填写两条验证链路同步修复。
