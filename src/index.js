@@ -760,9 +760,20 @@ function resolveBot(ctx, config, sub, channelId) {
 
 // QQ adapter 抛出的错误未必有 message（KoishiError / HTTPError 常把信息放在 data / response 里），
 // 之前只取 error.message 导致日志出现「失败：」后空白，无法定位。这里把所有常见字段拼出来。
-function formatSendError(error) {
+function formatSendError(error, depth = 0) {
   if (!error) return '未知错误'
   if (typeof error === 'string') return error
+
+  // @satorijs/core 的 MessageEncoder.send() 会把所有发送失败聚合成一个自定义
+  // AggregateError：它的 name 仍是 "Error"、message 为空，真正的 adapter 错误
+  // （含 code / response.data / trace）全在 error.errors[] 里。必须先递归展开，
+  // 否则兜底逻辑会把数组转成 "[object]"，日志就只剩「Error: Error」。
+  // 限制递归深度，防止异常的循环结构导致死循环。
+  if (Array.isArray(error.errors) && error.errors.length && depth < 3) {
+    const details = error.errors.map((item, i) => `[${i + 1}] ${formatSendError(item, depth + 1)}`)
+    const head = error.message ? `${error.message} => ` : ''
+    return `${head}${error.errors.length} 个发送错误：${details.join(' ; ')}`
+  }
 
   const parts = []
   if (error.message) parts.push(String(error.message))
@@ -809,7 +820,14 @@ function formatSendError(error) {
         if (key === 'stack' || key === 'name' || key === 'message') continue
         const value = error[key]
         if (value == null || typeof value === 'function') continue
-        rest[key] = typeof value === 'object' ? '[object]' : value
+        // 不要把对象/数组粗暴转成 "[object]"（这正是之前吞掉 AggregateError.errors 的原因）。
+        // 用 JSON 序列化保留内容，失败再退回类型标记。
+        if (typeof value === 'object') {
+          try { rest[key] = JSON.parse(JSON.stringify(value)) }
+          catch { rest[key] = Array.isArray(value) ? `Array(${value.length})` : `[${value.constructor?.name || 'object'}]` }
+        } else {
+          rest[key] = value
+        }
       }
       extra = JSON.stringify(rest)
       if (extra === '{}') extra = ''

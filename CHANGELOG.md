@@ -1,5 +1,9 @@
 # 更新日志
 
+## 1.5.10 (2026-12-15)
+
+- **修复推送失败日志吞掉真实错误（关键）**：`@satorijs/core` 的 `MessageEncoder.send()` 会把发送失败聚合成自定义 `AggregateError`——其 `name` 仍是 `Error`、`message` 为空，真正的错误（错误码 / traceid / 返回体）全在 `error.errors[]` 数组里。此前 `formatSendError()` 没展开该数组，兜底逻辑又把它转成 `[object]`，导致日志只剩「Error: Error | {"errors":"[object]"}」，无法判断失败原因。现改为递归展开 `errors[]`（限深 3 层），逐个打印子错误详情，中文错误码提示也能正常命中。下次重测即可看到真实原因（如主动消息无权限、图片上传被拒、频控等）。
+
 ## 1.5.9 (2026-12-15)
 
 - **推送失败日志补强**：1.5.8 的 `formatSendError()` 只覆盖了 `response.data.code` 等少数路径，遇到不同包装层级的错误仍会退化成 `Error: Error`，无法定位。现改为逐层查找 `code / errCode / qqCode / ret / retcode / message`，并兼容 `error.data`、`error.response.data`、HTTP 状态码、`x-tps-trace-id` 追踪 ID 与完整返回体；空 Error 也会打印堆栈前几行，至少能看出是哪一层抛的。
