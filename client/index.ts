@@ -45,6 +45,15 @@ interface LogPanelState {
   total: number
 }
 
+type LogLevelFilter = 'all' | LogEntry['level']
+
+const LOG_LEVEL_LABELS: Record<LogEntry['level'], string> = {
+  info: '信息',
+  warn: '警告',
+  error: '错误',
+  debug: '调试',
+}
+
 const requestApi = async <T>(path: string, method = 'GET', body?: Record<string, unknown>): Promise<T> => {
   const response = await fetch(`${API_PREFIX}${path}`, {
     method,
@@ -75,6 +84,15 @@ const formatClock = (value: number) => new Intl.DateTimeFormat('zh-CN', {
   hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
 }).format(new Date(value))
 
+const formatClockMs = (value: number) => {
+  const ms = new Date(value).getMilliseconds()
+  return `${formatClock(value)}.${String(ms).padStart(3, '0')}`
+}
+
+// 把日志导出为纯文本，方便复制出来排障（例如发给出错排查）。
+const formatLogText = (entry: LogEntry) =>
+  `[${formatTime(entry.time)}] [${entry.level.toUpperCase()}] ${entry.message}`
+
 const styles = {
   card: 'background: var(--card-bg, #fff); border: 1px solid var(--border, #d0d7de); border-radius: 16px; padding: 16px; box-shadow: 0 4px 16px rgba(31, 35, 40, 0.06);',
   embedCard: 'width: 100%; background: var(--card-bg, #fff); border: 1px solid var(--border, #d0d7de); border-radius: 14px; padding: 14px;',
@@ -104,8 +122,12 @@ const styles = {
   input: 'appearance: none; border: 1px solid var(--border, #d0d7de); background: var(--bg, #fff); color: var(--fg1, #1f2328); padding: 7px 10px; border-radius: 8px; font-size: 13px; min-width: 180px;',
   divider: 'border-top: 1px solid var(--border, #d0d7de); margin-top: 6px; padding-top: 12px; display: grid; gap: 10px;',
   subTitle: 'font-size: 13px; font-weight: 700; color: var(--fg1, #1f2328);',
-  logBox: 'max-height: 260px; overflow-y: auto; border: 1px solid var(--border, #d0d7de); border-radius: 8px; padding: 8px 10px; background: var(--bg2, rgba(127,127,127,0.06)); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.6;',
-  logRow: 'display: grid; grid-template-columns: 76px 44px minmax(0, 1fr); gap: 8px; padding: 2px 0; border-bottom: 1px solid rgba(127,127,127,0.12); word-break: break-all;',
+  logBox: 'max-height: 360px; overflow-y: auto; border: 1px solid var(--border, #d0d7de); border-radius: 8px; padding: 8px 10px; background: var(--bg2, rgba(127,127,127,0.06)); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.6;',
+  logRow: 'display: grid; grid-template-columns: 96px 46px minmax(0, 1fr); gap: 8px; padding: 3px 0; border-bottom: 1px solid rgba(127,127,127,0.12); align-items: start;',
+  logMsg: 'white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;',
+  logFilters: 'display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px;',
+  logFilterBtn: 'appearance: none; border: 1px solid var(--border, #d0d7de); background: transparent; color: var(--fg2, #57606a); padding: 3px 9px; border-radius: 999px; cursor: pointer; font-size: 12px;',
+  logFilterActive: 'background: #0969da; border-color: #0969da; color: #fff;',
   notice: 'font-size: 12px; line-height: 1.7; color: #0550ae; background: rgba(9,105,218,0.08); border: 1px solid rgba(9,105,218,0.25); border-radius: 8px; padding: 8px 10px;',
 }
 
@@ -252,6 +274,8 @@ const useLoginState = () => {
 const useLogState = () => {
   const state = ref<LogPanelState>({ logs: [], debug: false, total: 0 })
   const autoRefresh = ref(true)
+  const levelFilter = ref<LogLevelFilter>('all')
+  const copied = ref(false)
   const actionError = ref('')
   let timer: number | null = null
   let loading = false
@@ -278,6 +302,18 @@ const useLogState = () => {
     }
   }
 
+  const copyLogs = async () => {
+    const text = state.value.logs.map(formatLogText).join('\n')
+    if (!text) return
+    try {
+      await navigator.clipboard.writeText(text)
+      copied.value = true
+      window.setTimeout(() => { copied.value = false }, 1500)
+    } catch {
+      actionError.value = '复制失败：当前浏览器不允许访问剪贴板，请手动选择日志文本复制。'
+    }
+  }
+
   onMounted(async () => {
     await refresh()
     timer = window.setInterval(() => {
@@ -289,47 +325,74 @@ const useLogState = () => {
     if (timer !== null) window.clearInterval(timer)
   })
 
-  return { state, autoRefresh, actionError, refresh, clear }
+  return { state, autoRefresh, levelFilter, copied, actionError, refresh, clear, copyLogs }
 }
 
 const LogCard = defineComponent({
   name: 'WeiboQqBroadcastLogCard',
   setup() {
-    const { state, autoRefresh, actionError, refresh, clear } = useLogState()
+    const { state, autoRefresh, levelFilter, copied, actionError, refresh, clear, copyLogs } = useLogState()
     const listRef = ref<HTMLElement | null>(null)
+    let lastCount = 0
     onUpdated(() => {
-      if (listRef.value) listRef.value.scrollTop = listRef.value.scrollHeight
+      if (!listRef.value) return
+      // 仅在底部附近时才自动滚动，避免查看历史时被强制拉到底部
+      const el = listRef.value
+      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120
+      if (nearBottom || state.value.logs.length < lastCount) el.scrollTop = el.scrollHeight
+      lastCount = state.value.logs.length
     })
     const levelColor = (level: LogEntry['level']) => level === 'error'
       ? '#cf222e'
       : level === 'warn' ? '#9a6700' : level === 'debug' ? '#8250df' : '#57606a'
 
-    return () => h('div', { style: styles.embedCard }, [
-      h('div', { style: styles.title }, '插件日志'),
-      h('div', { style: styles.hint }, state.value.debug
-        ? '详细调试日志已开启：Cookie 字段长度、二维码提取与登录流程信息都会显示在这里。'
-        : '当前只显示常规日志。需要 Cookie 字段长度等排障信息时，请在「高级设置」中开启「是否输出详细调试日志」。'),
-      h('div', { ref: listRef, style: styles.logBox }, state.value.logs.length
-        ? state.value.logs.map((entry) => h('div', { style: styles.logRow }, [
-            h('span', { style: 'color: var(--fg2, #57606a);' }, formatClock(entry.time)),
-            h('span', { style: `color: ${levelColor(entry.level)}; font-weight: 700;` }, entry.level.toUpperCase()),
-            h('span', null, entry.message),
-          ]))
-        : h('div', { style: styles.placeholder }, '暂无日志。登录、Cookie 检查与播报过程中的信息会显示在这里。')),
-      h('div', { style: styles.buttons }, [
-        h('button', {
+    const filters: Array<{ key: LogLevelFilter; label: string }> = [
+      { key: 'all', label: '全部' },
+      { key: 'error', label: '仅错误' },
+      { key: 'warn', label: '仅警告' },
+      { key: 'info', label: '仅信息' },
+      { key: 'debug', label: '仅调试' },
+    ]
+
+    return () => {
+      const visibleLogs = levelFilter.value === 'all'
+        ? state.value.logs
+        : state.value.logs.filter((entry) => entry.level === levelFilter.value)
+      return h('div', { style: styles.embedCard }, [
+        h('div', { style: styles.title }, '插件日志'),
+        h('div', { style: styles.hint }, state.value.debug
+          ? '详细调试日志已开启：Cookie 字段长度、二维码提取与登录流程信息都会显示在这里。'
+          : '当前只显示常规日志。需要 Cookie 字段长度等排障信息时，请在「高级设置」中开启「是否输出详细调试日志」。'),
+        h('div', { style: styles.logFilters }, filters.map((f) => h('button', {
           type: 'button',
-          style: styles.button,
-          onClick: (e: Event) => { e.preventDefault(); autoRefresh.value = !autoRefresh.value },
-        }, autoRefresh.value ? '暂停自动刷新' : '继续自动刷新'),
-        h('button', { type: 'button', style: styles.button, onClick: (e: Event) => { e.preventDefault(); void refresh() } }, '立即刷新'),
-        h('button', { type: 'button', style: `${styles.button} ${styles.danger}`, onClick: (e: Event) => { e.preventDefault(); void clear() } }, '清空日志'),
-        h('span', { style: styles.hint }, `共 ${state.value.total} 条，显示最近 ${state.value.logs.length} 条`),
-      ]),
-      actionError.value
-        ? h('div', { style: `${styles.info};${styles.error}` }, `日志读取失败：${actionError.value}`)
-        : null,
-    ])
+          style: `${styles.logFilterBtn}${levelFilter.value === f.key ? ` ${styles.logFilterActive}` : ''}`,
+          onClick: (e: Event) => { e.preventDefault(); levelFilter.value = f.key },
+        }, f.label))),
+        h('div', { ref: listRef, style: styles.logBox }, visibleLogs.length
+          ? visibleLogs.map((entry) => h('div', { style: styles.logRow }, [
+              h('span', { style: 'color: var(--fg2, #57606a);', title: formatTime(entry.time) }, formatClockMs(entry.time)),
+              h('span', { style: `color: ${levelColor(entry.level)}; font-weight: 700;` }, LOG_LEVEL_LABELS[entry.level] || entry.level.toUpperCase()),
+              h('span', { style: styles.logMsg }, entry.message),
+            ]))
+          : h('div', { style: styles.placeholder }, state.value.logs.length
+              ? `当前筛选下没有日志（共 ${state.value.logs.length} 条，可切换「全部」查看）。`
+              : '暂无日志。登录、Cookie 检查与播报过程中的信息会显示在这里。')),
+        h('div', { style: styles.buttons }, [
+          h('button', {
+            type: 'button',
+            style: styles.button,
+            onClick: (e: Event) => { e.preventDefault(); autoRefresh.value = !autoRefresh.value },
+          }, autoRefresh.value ? '暂停自动刷新' : '继续自动刷新'),
+          h('button', { type: 'button', style: styles.button, onClick: (e: Event) => { e.preventDefault(); void refresh() } }, '立即刷新'),
+          h('button', { type: 'button', style: styles.button, onClick: (e: Event) => { e.preventDefault(); void copyLogs() } }, copied.value ? '已复制 ✓' : '复制日志'),
+          h('button', { type: 'button', style: `${styles.button} ${styles.danger}`, onClick: (e: Event) => { e.preventDefault(); void clear() } }, '清空日志'),
+          h('span', { style: styles.hint }, `共 ${state.value.total} 条，已加载 ${state.value.logs.length} 条，当前显示 ${visibleLogs.length} 条`),
+        ]),
+        actionError.value
+          ? h('div', { style: `${styles.info};${styles.error}` }, `日志操作提示：${actionError.value}`)
+          : null,
+      ])
+    }
   },
 })
 

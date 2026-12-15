@@ -758,25 +758,101 @@ function resolveBot(ctx, config, sub, channelId) {
   return candidates[0]
 }
 
-// QQ adapter 抛出的错误未必有 message（ KoishiError 常把信息放在 data / response 里），
+// QQ adapter 抛出的错误未必有 message（KoishiError / HTTPError 常把信息放在 data / response 里），
 // 之前只取 error.message 导致日志出现「失败：」后空白，无法定位。这里把所有常见字段拼出来。
 function formatSendError(error) {
   if (!error) return '未知错误'
   if (typeof error === 'string') return error
+
   const parts = []
   if (error.message) parts.push(String(error.message))
-  const code = error.code ?? error.data?.code ?? error.response?.data?.code
+
+  // QQ 官方 adapter 基于 Koishi HTTP（got），真实错误码藏在 response.data，
+  // 例如 { code: 40034105, message: '主动消息发送失败，无权限' }。
+  // 不同 adapter 包装层级不同，逐层找一遍，并兼容 qqCode / errCode / ret 等别名。
+  const code = error.code ?? error.errCode ?? error.qqCode
+    ?? error.data?.code ?? error.data?.ret ?? error.data?.errcode
+    ?? error.response?.data?.code ?? error.response?.data?.ret
   if (code != null && !parts.some((p) => p.includes(String(code)))) parts.push(`code=${code}`)
+
   const retcode = error.data?.retcode ?? error.response?.data?.retcode
   if (retcode != null) parts.push(`retcode=${retcode}`)
-  const apiMessage = error.data?.message ?? error.response?.data?.message
+
+  const apiMessage = error.data?.message ?? error.data?.msg
+    ?? error.response?.data?.message ?? error.response?.data?.msg
   if (apiMessage && !parts.some((p) => p.includes(String(apiMessage)))) parts.push(String(apiMessage))
+
+  const status = error.response?.status ?? error.status
+  if (status) parts.push(`HTTP ${status}`)
+
+  // trace id 是向 QQ 开放平台报障的关键凭据
+  const trace = error.traceId ?? error.trace_id
+    ?? error.response?.headers?.get?.('x-tps-trace-id')
+  if (trace) parts.push(`trace=${trace}`)
+
+  // 整个返回体打出来，避免遗漏官方新增的错误字段
   try {
-    const json = JSON.stringify(error.data ?? error.response?.data ?? {})
-    if (json && json !== '{}' && !parts.some((p) => p.includes(json))) parts.push(json)
+    const payload = error.response?.data ?? error.data
+    if (payload) {
+      const json = typeof payload === 'string' ? payload : JSON.stringify(payload)
+      if (json && json !== '{}' && !parts.some((p) => p.includes(json))) parts.push(`payload=${json}`)
+    }
   } catch {}
-  if (!parts.length && error.name) parts.push(`Error: ${error.name}`)
-  return parts.join(' | ') || '未知错误'
+
+  // 连 message / data 都没有的空 Error：把自有属性和堆栈首行兜出来，
+  // 至少能看出是哪一层抛的（adapter / 消息编码 / 图片上传）。
+  if (!parts.length) {
+    let extra = ''
+    try {
+      const rest = {}
+      for (const key of Object.keys(error)) {
+        if (key === 'stack' || key === 'name' || key === 'message') continue
+        const value = error[key]
+        if (value == null || typeof value === 'function') continue
+        rest[key] = typeof value === 'object' ? '[object]' : value
+      }
+      extra = JSON.stringify(rest)
+      if (extra === '{}') extra = ''
+    } catch {}
+    const head = String(error.stack || '').split('\n').slice(1, 3).join(' ').trim()
+    parts.push(`Error: ${error.name || 'Error'}${extra ? ' | ' + extra : ''}${head ? ' | 来源 ' + head : ''}`)
+  }
+
+  return parts.join(' | ')
+}
+
+// 把 QQ 官方机器人的常见错误码翻译成可操作的排查提示。
+function sendErrorHint(detail) {
+  const text = String(detail)
+  const has = (code) => text.includes(String(code))
+  if (has(40034105) || /无权限|not.*permission/i.test(text)) {
+    return '主动消息无权限：本插件定时播报属于「主动消息」，需群主在手机 QQ 群设置里点开机器人，开启「允许主动在群聊内发言 / 主动推送消息」开关（默认关闭）。'
+  }
+  if (has(40034100) || has(40073001) || /频控|频率限制/i.test(text)) {
+    return '主动消息超频控：单群每分钟最多 20 条、每天 1000 条，请调大播报间隔或关闭截图/多图（每张图算一条消息）。'
+  }
+  if (has(304018) || has(40054016) || /离线|下线|not.*online/i.test(text)) {
+    return '机器人不在线：QQ 官方机器人需在 WebSocket 保持在线才能发送，请检查 adapter 连接状态。'
+  }
+  if (has(304023)) {
+    return '消息已进入人工审核（304023 非失败）：稍后会在群里出现，无需重试。'
+  }
+  if (has(40034101) || has(40054003) || /非群成员|不是群成员/i.test(text)) {
+    return '机器人不在该群：请确认群 OpenID 对应的是当前机器人，且机器人已在群内。'
+  }
+  if (has(40054002) || /禁言/i.test(text)) {
+    return '机器人被禁言：请在群设置里解除禁言后重试。'
+  }
+  if (has(40054010) || /url.*not.*allow|不允许发送.*链接/i.test(text)) {
+    return '消息含链接被拒：可在订阅设置里关闭「显示链接」后重试。'
+  }
+  if (has(40054007) || /长度超限|too long/i.test(text)) {
+    return '消息过长：请减少图片数量或关闭长文本展开。'
+  }
+  if (has(40034128) || has(40054005)) {
+    return '被动回复次数/去重限制：同一条消息的回复次数已用尽，定时播报会转为主动消息发送。'
+  }
+  return ''
 }
 
 async function broadcast(ctx, config, state, sub, post) {
@@ -799,8 +875,14 @@ async function broadcast(ctx, config, state, sub, post) {
         logger.info(`已推送 ${mid} -> ${bot.platform}:${bot.selfId} / ${channelId}`)
       }
     } catch (error) {
-      logger.warn(`推送微博 ${mid} 到 ${channelId} 失败：${formatSendError(error)}`)
-      if (config.debug && error?.stack) logger.warn(`推送错误堆栈：${error.stack}`)
+      const detail = formatSendError(error)
+      logger.warn(`推送微博 ${mid} 到 ${channelId} 失败：${detail}`)
+      // 即使未开启 debug 也记录错误来源，避免只有「Error: Error」无从排查。
+      const stack = String(error?.stack || '')
+      if (stack) logger.warn(`推送错误堆栈：${stack.split('\n').slice(0, 5).join('\n')}`)
+      // 针对 QQ 官方机器人常见失败原因给出可操作的中文提示。
+      const hint = sendErrorHint(detail)
+      if (hint) logger.warn(`推送失败排查提示：${hint}`)
     }
   }
 }
