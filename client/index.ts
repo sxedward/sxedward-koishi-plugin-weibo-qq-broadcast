@@ -609,8 +609,8 @@ const LoginPanelCard = defineComponent({
           ? h('div', { style: `${styles.info};${styles.error}` }, `自动续期失败：${current.autoRenewError}`)
           : null,
         h('div', { style: styles.notice }, current?.canAutoRenew
-          ? '当前 Cookie 由扫码/短信登录获取，已启用自动续期：系统会定期用最新登录态刷新并保存新 Cookie，失效时也会先尝试续期，续期失败才通知。也可点下方「立即续期」手动刷新。'
-          : '当前 Cookie 无法静默续期：请确认已安装 koishi-plugin-puppeteer，并在登录面板重新「扫码登录」或「短信登录」以获取完整 Cookie。手动填写的整串 Cookie 无法自动续期，失效后需重新填写。'),
+          ? '当前 Cookie 已启用自动续期：系统会定期用最新登录态刷新并保存新 Cookie，失效时也会先尝试续期，续期失败才通知。扫码、短信或手动粘贴的 Cookie 都支持。也可点下方「立即续期」手动刷新。'
+          : '当前 Cookie 无法静默续期：请确认已安装并启用 koishi-plugin-puppeteer（续期靠它打开浏览器刷新登录态）。装好后重新打开本面板即可；续期仅在 Cookie 仍有效时可成功，彻底失效需重新登录。'),
         h('div', { style: styles.buttons }, [
           h('button', {
             type: 'button',
@@ -622,7 +622,7 @@ const LoginPanelCard = defineComponent({
             type: 'button',
             style: `${styles.button}${busy.value || renewBusy.value || !current?.canAutoRenew ? ` ${styles.disabled}` : ''}`,
             disabled: busy.value || renewBusy.value || !current?.canAutoRenew,
-            title: current?.canAutoRenew ? '用已保存的登录 Cookie 立即刷新并保存' : '仅扫码/短信登录的 Cookie 支持静默续期',
+            title: current?.canAutoRenew ? '用已保存的 Cookie 立即刷新并保存' : '需安装 koishi-plugin-puppeteer 才能续期',
             onClick: (e: Event) => { e.preventDefault(); void renewNow() },
           }, renewBusy.value ? '续期中…' : '立即续期'),
           h('button', {

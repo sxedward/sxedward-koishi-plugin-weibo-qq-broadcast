@@ -953,6 +953,33 @@ function buildCookieString(cookies) {
   return Array.from(merged, ([name, entry]) => `${name}=${entry.value}`).join('; ')
 }
 
+// 把整串 Cookie 文本还原成带域名的 cookie 对象数组，供手动粘贴的 Cookie 也能静默续期。
+// 用户粘贴的整串只有 name=value，没有 domain/path，无法直接注入浏览器；微博登录态核心
+// SUB/SUBP 固定在 .weibo.com 主域下，统一补 domain='.weibo.com'、path='/' 即可注入刷新。
+// 同名重复项按「更长值优先」去重，避免注入 SUB=旧 与 SUB=新 两份造成登录态不确定。
+function parseCookieStringToArray(raw) {
+  const text = String(raw || '').replace(/^Cookie\s*:\s*/i, '').trim()
+  if (!text) return []
+  const merged = new Map()
+  for (const part of text.split(';')) {
+    const item = part.trim()
+    if (!item) continue
+    const eq = item.indexOf('=')
+    if (eq <= 0) continue
+    const name = item.slice(0, eq).trim()
+    const value = item.slice(eq + 1).trim()
+    if (!name || !value) continue
+    const prev = merged.get(name)
+    if (!prev || value.length >= prev.length) merged.set(name, value)
+  }
+  return Array.from(merged, ([name, value]) => ({
+    name,
+    value,
+    domain: '.weibo.com',
+    path: '/',
+  }))
+}
+
 function normalizeProfile(user) {
   if (!user) return null
   const screenName = String(user.screen_name || user.screenName || user.name || '').trim()
@@ -1008,6 +1035,9 @@ async function loadCookie(ctx, config, state) {
     state.cookies = []
   }
   if (!Array.isArray(state.cookies)) state.cookies = []
+  // 兼容旧数据：手动粘贴保存的 Cookie 历史记录里 cookies 为空数组，这里即时补齐，
+  // 让用户升级后无需重新粘贴即可获得静默续期能力。
+  if (!state.cookies.length && state.cookie) state.cookies = parseCookieStringToArray(state.cookie)
   state.lastCookieRefreshAt = record?.updatedAt || null
   if (!state.cookie) return false
   await checkCookieValidity(ctx, config, state, { notify: false })
@@ -2145,9 +2175,10 @@ module.exports.apply = (ctx, config) => {
         }
 
         const cookie = raw.replace(/^Cookie\s*:\s*/i, '').trim()
-        // 手动提供的是整串文本，没有逐条 cookie 对象，清空旧的 XSRF 缓存避免误用
+        // 从整串文本还原带域名的 cookie 对象，使手动 Cookie 也能走静默续期。
+        // 解析只补 .weibo.com 主域与 path=/，核心登录态 SUB/SUBP 就在这个域下。
         state.cookie = cookie
-        state.cookies = []
+        state.cookies = parseCookieStringToArray(cookie)
         state.lastCookieRefreshAt = Date.now()
         await saveCookieRecord(ctx, state.cookie, state.cookies)
 

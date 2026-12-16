@@ -1,5 +1,13 @@
 # 更新日志
 
+## 1.5.12 (2026-12-16)
+
+- **手动粘贴的 Cookie 现也支持静默续期**：此前只有扫码/短信登录保存的完整 Cookie 能续期，手动粘贴的整串 Cookie 因缺少域名信息（`state.cookies` 为空）被判定 `canAutoRenew=false`，无法刷新。
+  - 新增 `parseCookieStringToArray()`：把整串 `name=value; ...` 文本还原成带域名的 cookie 对象（统一补 `.weibo.com` 主域 + `path=/`，核心登录态 `SUB/SUBP` 就在该域），同名重复项按「更长值优先」去重，兼容带 `=` 的值与 `Cookie:` 前缀。
+  - 手动保存 Cookie 时同步写入解析出的 cookie 数组；加载旧数据时若「有 Cookie 字符串但数组为空」也即时补齐，**升级后无需重新粘贴**即可获得续期能力。
+  - 全链路复用 1.5.11 的续期逻辑（定时续期、失效先续期、保存前实测有效性、「立即续期」按钮），`canAutoRenew` 随数组补齐自动变 true。
+  - 限制不变：需 `koishi-plugin-puppeteer`，且仅在 Cookie 仍有效时可续；彻底失效仍需重新登录。设置页/说明文档已同步更新，不再显示「手动 Cookie 无法续期」。
+
 ## 1.5.11 (2026-12-15)
 
 - **Cookie 自动续期**：此前 `renewCookieSilently()` 已实现却从未被调用，Cookie 失效只能通知、无法自动恢复。现正式接通并完善：
