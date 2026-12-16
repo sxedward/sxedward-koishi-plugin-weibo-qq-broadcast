@@ -1,5 +1,14 @@
 # 更新日志
 
+## 1.5.11 (2026-12-15)
+
+- **Cookie 自动续期**：此前 `renewCookieSilently()` 已实现却从未被调用，Cookie 失效只能通知、无法自动恢复。现正式接通并完善：
+  - 每 `autoRenewInterval` 分钟（默认 180）用 Puppeteer 打开微博刷新登录态，取回新 Cookie **先实测有效性，通过才覆盖保存**，并自动用于后续播报；
+  - 有效性检查发现失效时先尝试续期，成功则不发失效通知，失败才通知；
+  - 加并发锁（`renewing`），避免与登录/检查同时开页面互相污染 Cookie；续期用 CDP 全域采样（复用扫码登录同款 `collectLoginCookies`），避免跨域 SUB 漏取。
+  - 新增配置 `autoRenew`（默认开）、`autoRenewInterval`（默认 180 分钟）；设置页状态栏显示「自动续期」状态与「上次续期」时间，并新增「立即续期」按钮；新增 `/renew` 接口。
+  - 限制：自动续期需 koishi-plugin-puppeteer，且仅扫码/短信登录保存的完整 Cookie 可用；手动填写的整串 Cookie 无域名信息，无法静默续期，失效后需重新登录或重新填写。
+
 ## 1.5.10 (2026-12-15)
 
 - **修复推送失败日志吞掉真实错误（关键）**：`@satorijs/core` 的 `MessageEncoder.send()` 会把发送失败聚合成自定义 `AggregateError`——其 `name` 仍是 `Error`、`message` 为空，真正的错误（错误码 / traceid / 返回体）全在 `error.errors[]` 数组里。此前 `formatSendError()` 没展开该数组，兜底逻辑又把它转成 `[object]`，导致日志只剩「Error: Error | {"errors":"[object]"}」，无法判断失败原因。现改为递归展开 `errors[]`（限深 3 层），逐个打印子错误详情，中文错误码提示也能正常命中。下次重测即可看到真实原因（如主动消息无权限、图片上传被拒、频控等）。

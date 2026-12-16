@@ -26,6 +26,13 @@ interface LoginPanelState {
   qrImageDataUrl: string | null
   lastQrUpdatedAt: number | null
   lastCookieRefreshAt: number | null
+  lastAutoRenewAt: number | null
+  autoRenewEnabled: boolean
+  autoRenewInterval: number
+  autoRenewStatus: 'idle' | 'success' | 'failed'
+  autoRenewError: string | null
+  canAutoRenew: boolean
+  renewing: boolean
   lastCheckedAt: number | null
   profile: WeiboProfile | null
   loginUrl: string
@@ -136,6 +143,8 @@ const useLoginState = () => {
   const busy = ref(false)
   const smsBusy = ref(false)
   const manualBusy = ref(false)
+  const renewBusy = ref(false)
+  const renewResult = ref('')
   const manualResult = ref('')
   const actionError = ref('')
   let timer: number | null = null
@@ -257,6 +266,26 @@ const useLoginState = () => {
     }
   }
 
+  const renewNow = async () => {
+    renewBusy.value = true
+    actionError.value = ''
+    renewResult.value = ''
+    try {
+      const result = await requestApi<ActionResult>('/renew', 'POST')
+      if (!result.success) throw new Error(result.error || result.message || '续期失败')
+      renewResult.value = result.message || 'Cookie 已自动续期并保存'
+      if (result.state) state.value = result.state
+      await refresh()
+      return true
+    } catch (error) {
+      captureError(error)
+      await refresh()
+      return false
+    } finally {
+      renewBusy.value = false
+    }
+  }
+
   onMounted(async () => {
     await refresh()
     timer = window.setInterval(() => {
@@ -268,7 +297,7 @@ const useLoginState = () => {
     if (timer !== null) window.clearInterval(timer)
   })
 
-  return { state, busy, smsBusy, manualBusy, manualResult, actionError, refresh, startLogin, check, clear, sendSms, loginWithSms, saveManualCookie }
+  return { state, busy, smsBusy, manualBusy, renewBusy, renewResult, manualResult, actionError, refresh, startLogin, check, clear, sendSms, loginWithSms, saveManualCookie, renewNow }
 }
 
 const useLogState = () => {
@@ -402,7 +431,7 @@ const LoginPanelCard = defineComponent({
     embedded: Boolean,
   },
   setup(props) {
-    const { state, busy, smsBusy, manualBusy, manualResult, actionError, refresh, startLogin, check, clear, sendSms, loginWithSms, saveManualCookie } = useLoginState()
+    const { state, busy, smsBusy, manualBusy, renewBusy, renewResult, manualResult, actionError, refresh, startLogin, check, clear, sendSms, loginWithSms, saveManualCookie, renewNow } = useLoginState()
     const phone = ref('')
     const smsCode = ref('')
     const manualCookie = ref('')
@@ -439,6 +468,12 @@ const LoginPanelCard = defineComponent({
           : null,
         h('span', { style: styles.statusItem }, `来源：${sourceText}`),
         h('span', { style: styles.statusItem }, `更新：${formatTime(current?.lastCookieRefreshAt)}`),
+        h('span', {
+          style: `${styles.statusItem}; color: ${current?.autoRenewEnabled ? '#1a7f37' : '#57606a'};`,
+        }, `自动续期：${current?.autoRenewEnabled ? `已开启（每 ${current?.autoRenewInterval || 180} 分钟）` : '已关闭'}`),
+        current?.lastAutoRenewAt
+          ? h('span', { style: styles.statusItem }, `上次续期：${formatTime(current.lastAutoRenewAt)}`)
+          : null,
       ])
 
       const qrPlaceholderText = waiting
@@ -567,6 +602,15 @@ const LoginPanelCard = defineComponent({
           tabButton('sms', '短信登录 / 手动 Cookie'),
         ]),
         activeTab.value === 'qr' ? qrPanel : smsPanel,
+        renewResult.value
+          ? h('div', { style: `${styles.info}; color: #1a7f37;` }, renewResult.value)
+          : null,
+        current?.autoRenewStatus === 'failed' && current?.autoRenewError
+          ? h('div', { style: `${styles.info};${styles.error}` }, `自动续期失败：${current.autoRenewError}`)
+          : null,
+        h('div', { style: styles.notice }, current?.canAutoRenew
+          ? '当前 Cookie 由扫码/短信登录获取，已启用自动续期：系统会定期用最新登录态刷新并保存新 Cookie，失效时也会先尝试续期，续期失败才通知。也可点下方「立即续期」手动刷新。'
+          : '当前 Cookie 无法静默续期：请确认已安装 koishi-plugin-puppeteer，并在登录面板重新「扫码登录」或「短信登录」以获取完整 Cookie。手动填写的整串 Cookie 无法自动续期，失效后需重新填写。'),
         h('div', { style: styles.buttons }, [
           h('button', {
             type: 'button',
@@ -574,6 +618,13 @@ const LoginPanelCard = defineComponent({
             disabled: busy.value,
             onClick: (e: Event) => { e.preventDefault(); void check() },
           }, '立即检查'),
+          h('button', {
+            type: 'button',
+            style: `${styles.button}${busy.value || renewBusy.value || !current?.canAutoRenew ? ` ${styles.disabled}` : ''}`,
+            disabled: busy.value || renewBusy.value || !current?.canAutoRenew,
+            title: current?.canAutoRenew ? '用已保存的登录 Cookie 立即刷新并保存' : '仅扫码/短信登录的 Cookie 支持静默续期',
+            onClick: (e: Event) => { e.preventDefault(); void renewNow() },
+          }, renewBusy.value ? '续期中…' : '立即续期'),
           h('button', {
             type: 'button',
             style: `${styles.button} ${styles.danger}${busy.value ? ` ${styles.disabled}` : ''}`,

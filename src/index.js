@@ -169,6 +169,10 @@ const CookieGroup = Schema.object({
     .description('旧配置兼容字段，已隐藏。手动填写 Cookie 请在「微博 Cookie 登录」面板的「手动填写 Cookie」标签页操作。'),
   cookieCheckInterval: Schema.number().min(1).max(1440).default(30)
     .description('Cookie 有效性检查间隔，单位：分钟。'),
+  autoRenew: Schema.boolean().default(true)
+    .description('自动续期：用已保存的登录 Cookie 定期刷新并自动保存新 Cookie（需 koishi-plugin-puppeteer，且 Cookie 由扫码/短信登录获取）。仅手动填写的整串 Cookie 无法静默续期。'),
+  autoRenewInterval: Schema.number().min(1).max(720).default(180)
+    .description('自动续期间隔，单位：分钟（默认 180 = 每 3 小时）。续期成功会保存到数据库并自动用于后续播报。'),
   expiryNotify: Schema.boolean().default(true)
     .description('Cookie 失效时是否发送通知。'),
   expiryNotifyChannels: Schema.array(Schema.string()).default([])
@@ -1031,10 +1035,27 @@ async function checkCookieValidity(ctx, config, state, options = {}) {
       timeout: 15000,
     })
     const payload = parseLooseJson(response.data)
-    const { valid, profile } = readLoginPayload(payload)
+    let { valid, profile } = readLoginPayload(payload)
+
+    // 检测到失效时，先尝试静默续期（仅在登录保存了完整 Cookie、且开启自动续期时）
+    if (!valid && options.tryRenew !== false && config.autoRenew !== false && state.cookies.length) {
+      const renewed = await renewCookieSilently(ctx, config, state)
+      if (renewed.success) {
+        // 续期成功：用新 Cookie 重新读取登录态，避免把"已失效"状态写回面板
+        const retry = await ctx.http(WEIBO_CONFIG_API, {
+          method: 'GET',
+          headers: buildHeaders(config, state, 'https://m.weibo.cn/'),
+          responseType: 'json',
+          timeout: 15000,
+        })
+        const recheck = readLoginPayload(parseLooseJson(retry.data))
+        valid = recheck.valid
+        profile = recheck.profile || profile
+      }
+    }
 
     state.validity = valid ? 'valid' : 'invalid'
-    state.cookieStatusText = valid ? '有效' : '已失效，请重新扫码登录'
+    state.cookieStatusText = valid ? '有效' : '已失效，请在登录面板重新扫码/短信登录'
     state.profile = profile
     state.lastError = null
   } catch (error) {
@@ -1518,7 +1539,7 @@ async function loginWithQr(ctx, config, state, options = {}) {
   }
 }
 
-async function renewCookies(ctx, cookies) {
+async function renewCookies(ctx, config, cookies) {
   if (!ctx.puppeteer?.page) throw new Error('未检测到可用的 Puppeteer 服务')
   if (!ctx.puppeteer.browser && typeof ctx.puppeteer.start === 'function') {
     await ctx.puppeteer.start()
@@ -1528,12 +1549,20 @@ async function renewCookies(ctx, cookies) {
   await prepareLoginPage(page)
   try {
     const validCookies = (cookies || []).filter((cookie) => cookie?.name && cookie?.value && cookie?.domain)
-    if (validCookies.length) await page.setCookie(...validCookies)
+    if (!validCookies.length) throw new Error('没有可用于续期的完整 Cookie 数据（手动填写的整串 Cookie 无法静默续期）')
+    await page.setCookie(...validCookies)
+    // 访问 weibo.com 时微博会刷新 SUB 等登录态 Cookie 的有效期；走真实 UA 页面避免风控拦到登录页。
     await page.goto('https://weibo.com/', { waitUntil: 'networkidle2', timeout: 60000 })
     await wait(3000)
-    if (!(await isLoggedIn(page))) throw new Error('Cookie 续期失败，需要重新扫码登录')
-    const nextCookies = await page.cookies()
-    return { cookies: nextCookies, cookieString: buildCookieString(nextCookies) }
+    if (!(await isLoggedIn(page))) throw new Error('Cookie 续期失败：微博已退出登录，需要重新扫码/短信登录')
+    // 复用扫码登录的同款 CDP 全域采样：SUB 常写在 .weibo.com 等跨域域下，
+    // page.cookies() 只看当前页会漏，导致续期拿到的 Cookie 不完整、反而覆盖掉还能用的旧 Cookie。
+    const collected = await collectLoginCookies(page, config)
+    if (!collected.cookieString) throw new Error('续期后未取到有效 Cookie')
+    // 关键：保存前实测。新 Cookie 无效就绝不覆盖数据库里可能仍可用的旧 Cookie。
+    const verification = await verifyCookieString(ctx, collected.cookieString)
+    if (!verification.valid) throw new Error(`续期得到的 Cookie 未通过有效性验证：${verification.error || '微博未识别该登录态'}`)
+    return { ...collected, profile: verification.profile }
   } finally {
     await page.close().catch(() => {})
   }
@@ -1558,6 +1587,13 @@ function getLoginPanelState(ctx, config, state) {
     qrImageDataUrl: state.qrImageDataUrl,
     lastQrUpdatedAt: state.lastQrUpdatedAt,
     lastCookieRefreshAt: state.lastCookieRefreshAt,
+    lastAutoRenewAt: state.lastAutoRenewAt,
+    autoRenewEnabled: config.autoRenew !== false,
+    autoRenewInterval: Number(config.autoRenewInterval || 180),
+    autoRenewStatus: state.autoRenewStatus,
+    autoRenewError: state.autoRenewError,
+    canAutoRenew: Boolean(state.cookies.length) && Boolean(ctx.puppeteer),
+    renewing: Boolean(state.renewing),
     lastCheckedAt: state.lastCheckedAt,
     profile: state.profile,
     loginUrl: LOGIN_URL,
@@ -1896,18 +1932,35 @@ async function completeSmsLogin(ctx, config, state, code) {
 }
 
 async function renewCookieSilently(ctx, config, state) {
-  if (!ctx.puppeteer) return
-  if (!state.cookies.length) return
+  // 并发保护：登录/扫码/手动检查可能同时触发，避免多开 Puppeteer 页面互相污染 Cookie。
+  if (state.renewing) return { success: false, skipped: true, reason: '正在续期中' }
+  if (!ctx.puppeteer) return { success: false, skipped: true, reason: '未检测到 koishi-plugin-puppeteer' }
+  if (!state.cookies.length) {
+    return { success: false, skipped: true, reason: '当前 Cookie 非扫码/短信登录获取，缺少完整 Cookie 数据，无法静默续期。请在登录面板重新扫码登录。' }
+  }
+
+  state.renewing = true
   try {
-    const result = await renewCookies(ctx, state.cookies)
+    const result = await renewCookies(ctx, config, state.cookies)
     state.cookie = result.cookieString
     state.cookies = result.cookies
-    await saveCookieRecord(ctx, state.cookie, state.cookies)
     state.lastCookieRefreshAt = Date.now()
+    state.lastAutoRenewAt = Date.now()
+    state.autoRenewStatus = 'success'
+    state.autoRenewError = null
+    await saveCookieRecord(ctx, state.cookie, state.cookies)
+    // 用刚保存的 Cookie 复核一次，确保面板状态与数据库一致
     await checkCookieValidity(ctx, config, state, { notify: false })
-    logger.info('微博 Cookie 已静默续期。')
+    if (result.profile?.screenName) state.profile = result.profile
+    logger.info('微博 Cookie 已自动续期并保存到数据库（新 Cookie 已通过有效性验证）。')
+    return { success: true, message: 'Cookie 已自动续期并保存' }
   } catch (error) {
-    logger.warn(`微博 Cookie 静默续期失败：${error.message}`)
+    state.autoRenewStatus = 'failed'
+    state.autoRenewError = error?.message || String(error)
+    logger.warn(`微博 Cookie 自动续期失败：${state.autoRenewError}`)
+    return { success: false, reason: state.autoRenewError }
+  } finally {
+    state.renewing = false
   }
 }
 
@@ -1918,6 +1971,9 @@ function clearCookieState(state) {
   state.cookieStatusText = '未登录，请在插件配置页扫码'
   state.profile = null
   state.lastError = null
+  state.lastAutoRenewAt = null
+  state.autoRenewStatus = 'idle'
+  state.autoRenewError = null
   state.loginState = 'idle'
   state.loginMessage = '等待操作'
   state.qrImageDataUrl = null
@@ -2003,6 +2059,10 @@ module.exports.apply = (ctx, config) => {
     lastError: null,
     lastCheckedAt: null,
     lastCookieRefreshAt: null,
+    lastAutoRenewAt: null,
+    autoRenewStatus: 'idle',
+    autoRenewError: null,
+    renewing: false,
     lastExpiryNotifyAt: 0,
     loginState: 'idle',
     loginMessage: '等待操作',
@@ -2055,6 +2115,21 @@ module.exports.apply = (ctx, config) => {
     server.post(`${API_PREFIX}/check`, async (koa) => {
       await checkCookieValidity(ctx, config, state, { notify: false })
       koa.body = getLoginPanelState(ctx, config, state)
+    })
+
+    // 手动触发一次自动续期（设置页「立即续期」按钮）
+    server.post(`${API_PREFIX}/renew`, async (koa) => {
+      if (state.renewing) {
+        koa.body = { success: false, error: '正在续期中，请稍后再试', state: getLoginPanelState(ctx, config, state) }
+        return
+      }
+      const result = await renewCookieSilently(ctx, config, state)
+      koa.body = {
+        success: Boolean(result.success),
+        error: result.reason || null,
+        message: result.message || null,
+        state: getLoginPanelState(ctx, config, state),
+      }
     })
 
     // 手动填写整串 Cookie：先实测有效性，有效才保存；无效不覆盖已保存的 Cookie
@@ -2171,8 +2246,21 @@ module.exports.apply = (ctx, config) => {
 
   ctx.setInterval(async () => {
     if (!ready) return
-    await checkCookieValidity(ctx, config, state, { notify: true })
+    // 失效检查：检测到失效时先尝试静默续期，续期失败才通知
+    await checkCookieValidity(ctx, config, state, { notify: true, tryRenew: true })
   }, Number(config.cookieCheckInterval || 30) * 60 * 1000)
+
+  // 主动自动续期：即使 Cookie 仍有效也定期刷新并保存，降低走到失效的概率。
+  // 首次延迟一个周期再执行，避免刚启动就占用 Puppeteer。
+  if (config.autoRenew !== false) {
+    const renewMs = Number(config.autoRenewInterval || 180) * 60 * 1000
+    ctx.setInterval(async () => {
+      if (!ready) return
+      if (state.renewing || state.loginState === 'pending') return
+      if (!getCookie(config, state)) return
+      await renewCookieSilently(ctx, config, state)
+    }, renewMs)
+  }
 
   ctx.command('weiboqq.cookie', '检查微博 Cookie 状态', { authority: 2 })
     .action(async () => {
