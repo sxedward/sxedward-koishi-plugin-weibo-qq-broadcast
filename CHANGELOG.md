@@ -1,5 +1,15 @@
 # 更新日志
 
+## 1.6.0 (2026-12-17)
+
+- **微博截图改为官方详情页真实截图，外观与原帖手机客户端页面一致**：此前 `screenshot` 只用一段自绘 HTML 模板渲染卡片（首字母占位头像、写死的「微博用户」、无时间/来源/互动数），观感朴素。本次改为优先截取微博官方渲染的页面。
+  - 新增 `buildDetailUrl()`：构造移动端单条微博详情页 `m.weibo.cn/detail/{mid}`（mid / idstr / bid 多字段兜底）。
+  - 新增 `injectCookiesForMobile()`：把已保存的完整 Cookie 原样注入浏览器，并把 `SUB/SUBP/ALF/XSRF-TOKEN` 等关键登录态额外复制到 `.weibo.cn` 域（手机站与 weibo.com 不同域，登录态独立），确保粉丝可见 / 超话内容也能正常显示；未识别登录态时补注入后自动重试一次。
+  - 新增 `renderDetailScreenshot()`：复用 `prepareLoginPage()` 的真实 UA + 去 `navigator.webdriver` 反风控，手机视口（默认 430px）打开详情页，等正文渲染 + 滚动触发图片懒加载后，从正文文本向上定位主微博卡片元素并截图（自动排除评论与推荐，只截这条微博）。
+  - 保留原模板为兜底 `renderTemplateScreenshot()`：官方详情页被风控拦截 / 页面改版 / Cookie 失效时自动回退，保证不会什么都不发。
+  - `renderPostScreenshot()` 改为先试官方详情页、失败再回退模板。
+  - 配置项调整：`screenshotWidth` 默认从 720 改为 430（手机宽度，范围放宽到 360），`screenshot` 与订阅覆盖项的描述更新为「优先官方详情页，失败回退自绘卡片」；README 截图章节重写。
+
 ## 1.5.12 (2026-12-16)
 
 - **手动粘贴的 Cookie 现也支持静默续期**：此前只有扫码/短信登录保存的完整 Cookie 能续期，手动粘贴的整串 Cookie 因缺少域名信息（`state.cookies` 为空）被判定 `canAutoRenew=false`，无法刷新。

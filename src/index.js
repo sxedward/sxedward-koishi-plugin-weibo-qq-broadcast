@@ -134,7 +134,7 @@ const SubscriptionSchema = Schema.object({
     .description('覆盖全局：是否 @全体成员。'),
 
   screenshot: Schema.boolean()
-    .description('覆盖全局：该订阅播报时是否附加网页截图（需 Puppeteer）。'),
+    .description('覆盖全局：该订阅播报时是否附加微博截图（需 Puppeteer，优先官方详情页）。'),
 }).description('订阅项')
 
 // 配置分组：数据结构保持扁平（intersect 会合并各分组字段），
@@ -157,9 +157,9 @@ const ContentGroup = Schema.object({
   mentionAll: Schema.boolean().default(false)
     .description('是否 @全体成员。仅 qqguild 平台会真正 @；qq 官方群会降级为纯文本提示。'),
   screenshot: Schema.boolean().default(false)
-    .description('播报时附加微博网页截图（需 koishi-plugin-puppeteer）。'),
-  screenshotWidth: Schema.number().min(400).max(1200).default(720)
-    .description('网页截图宽度（像素），高度按内容自适应。'),
+    .description('播报时附加微博截图（需 koishi-plugin-puppeteer）：优先截取微博官方手机详情页（与原帖界面一致），失败时回退为插件自绘卡片。'),
+  screenshotWidth: Schema.number().min(360).max(1200).default(430)
+    .description('截图宽度（像素），高度按内容自适应。官方详情页建议 430（手机宽度），越大越接近平板排版。'),
 }).description('推送内容').collapse()
 
 const CookieGroup = Schema.object({
@@ -650,12 +650,121 @@ function buildPostHtml(post, images) {
   </div></body></html>`
 }
 
-async function renderPostScreenshot(ctx, config, state, sub, post) {
+// 构造单条微博的移动端详情页地址。post.mid 是数字 mid，详情页同时接受数字 mid 与 base62 短码。
+function buildDetailUrl(post) {
+  const mid = String(post?.mid ?? post?.raw?.idstr ?? post?.raw?.id ?? post?.raw?.bid ?? '').trim()
+  if (!mid) return ''
+  return `https://m.weibo.cn/detail/${encodeURIComponent(mid)}`
+}
+
+// 手机站(m.weibo.cn)与 weibo.com 不同域，登录 Cookie 在各域下独立。
+// 把已保存的完整 Cookie 原样注入，再把关键登录态复制到 .weibo.cn，确保粉丝可见/超话内容也能看到。
+async function injectCookiesForMobile(page, config, state) {
+  const cookies = Array.isArray(state.cookies) ? state.cookies.filter((c) => c?.name && c?.value) : []
+  if (cookies.length) {
+    try {
+      await page.setCookie(...cookies.map((c) => ({
+        name: c.name,
+        value: c.value,
+        domain: c.domain || '.weibo.com',
+        path: c.path || '/',
+      })))
+    } catch {}
+  }
+  const keyNames = new Set(['SUB', 'SUBP', 'SSOLoginState', 'ALF', 'XSRF-TOKEN', 'XSRFToken', '_T_WM', 'MLOGIN'])
+  const merged = new Map()
+  for (const c of cookies) if (keyNames.has(c.name)) merged.set(c.name, c.value)
+  for (const p of parseCookieStringToArray(getCookie(config, state))) {
+    if (keyNames.has(p.name) && !merged.has(p.name)) merged.set(p.name, p.value)
+  }
+  const mobile = Array.from(merged, ([name, value]) => ({ name, value, domain: '.weibo.cn', path: '/' }))
+  if (mobile.length) {
+    try { await page.setCookie(...mobile) } catch {}
+  }
+}
+
+// 真实详情页截图：用手机视口打开 m.weibo.cn 的单条微博页，注入登录态后截主微博卡片。
+// 失败（风控 / 页面改版 / 无 Puppeteer）时返回 null，由 renderPostScreenshot 回退到自绘模板。
+async function renderDetailScreenshot(ctx, config, state, post) {
   if (!ctx.puppeteer?.page) return null
   if (!ctx.puppeteer.browser && typeof ctx.puppeteer.start === 'function') {
     await ctx.puppeteer.start()
   }
+  const url = buildDetailUrl(post)
+  if (!url) return null
+  const width = Math.max(360, Math.min(Number(config.screenshotWidth || 430), 430))
+  const snippet = getPostText(post).replace(/\s+/g, '').slice(0, 8)
+  const page = await ctx.puppeteer.page()
+  try {
+    await prepareLoginPage(page)
+    try { await page.setViewport({ width, height: 900, deviceScaleFactor: 2, isMobile: true, hasTouch: true }) } catch {}
+    await injectCookiesForMobile(page, config, state)
+    await page.goto(url, { waitUntil: 'networkidle2', timeout: 45000 })
+    // 若手机站因域上下文未建立而未识别登录态，补注入后再试一次
+    const firstText = await page.evaluate(() => document.body?.innerText || '').catch(() => '')
+    if (snippet && /登录|密码登录|二维码/.test(firstText.slice(0, 300)) && !firstText.includes(snippet)) {
+      await page.goto('https://m.weibo.cn/', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
+      await injectCookiesForMobile(page, config, state)
+      await page.goto(url, { waitUntil: 'networkidle2', timeout: 45000 })
+    }
+    if (snippet) {
+      await page.waitForFunction((s) => {
+        const body = (document.body?.innerText || '').replace(/\s+/g, '')
+        return body.includes(s)
+      }, { timeout: 15000, polling: 500 }, snippet).catch(() => {})
+    } else {
+      await wait(1500)
+    }
+    const finalText = await page.evaluate(() => document.body?.innerText || '').catch(() => '')
+    if (/访问受限|页面不存在|该微博已被删除|账号异常|因用户隐私设置/.test(finalText.slice(0, 500))) return null
+    // 滚动到底再回顶，触发懒加载图片
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight)).catch(() => {})
+    await wait(800)
+    await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {})
+    await wait(500)
 
+    // 从正文文本向上找宽度接近视口的祖先，只截这条微博卡片（不含评论与推荐）
+    const clip = snippet ? await page.evaluate((s) => {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+      let node
+      while ((node = walker.nextNode())) {
+        if (!(node.textContent || '').replace(/\s+/g, '').includes(s)) continue
+        let el = node.parentElement
+        let best = null
+        for (let i = 0; i < 9 && el; i++) {
+          const box = el.getBoundingClientRect()
+          const len = (el.innerText || '').length
+          if (box.width >= window.innerWidth * 0.8 && len < 4000) { best = el; break }
+          el = el.parentElement
+        }
+        if (!best) best = node.parentElement
+        const box = best.getBoundingClientRect()
+        return {
+          x: Math.max(0, Math.round(box.x)),
+          y: Math.max(0, Math.round(box.y)),
+          width: Math.round(box.width),
+          height: Math.round(box.height),
+        }
+      }
+      return null
+    }, snippet).catch(() => null) : null
+
+    const shotOptions = clip && clip.width > 100 && clip.height > 100
+      ? { type: 'png', clip }
+      : { type: 'png', fullPage: true }
+    const buffer = await page.screenshot(shotOptions)
+    return buffer
+  } catch (error) {
+    if (config.debug) logger.warn(`真实详情页截图失败，将回退模板：${error.message}`)
+    return null
+  } finally {
+    await page.close().catch(() => {})
+  }
+}
+
+// 自绘模板兜底：微博详情页截图不可用时仍给出一张规整卡片，不至于什么都不发。
+async function renderTemplateScreenshot(ctx, config, state, sub, post) {
+  if (!ctx.puppeteer?.page) return null
   const maxImages = Number(sub.maxImages ?? config.maxImages ?? 4)
   const urls = getImageUrls(post).slice(0, Math.max(0, Math.min(maxImages, 4)))
   const dataUrls = []
@@ -688,6 +797,12 @@ async function renderPostScreenshot(ctx, config, state, sub, post) {
   } finally {
     await page.close().catch(() => {})
   }
+}
+
+async function renderPostScreenshot(ctx, config, state, sub, post) {
+  const detail = await renderDetailScreenshot(ctx, config, state, post)
+  if (detail) return detail
+  return renderTemplateScreenshot(ctx, config, state, sub, post)
 }
 
 async function buildElements(ctx, config, state, sub, post, channelId) {
