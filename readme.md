@@ -137,8 +137,10 @@ Cookie 状态判断使用 `https://m.weibo.cn/api/config`，以 `data.login === 
 
 截图方式分两级，自动切换：
 
-1. **官方详情页截图（优先）**：用 Puppeteer 以手机视口打开微博官方单条微博页 `m.weibo.cn/detail/{mid}`，注入已保存的登录 Cookie 后截取卡片本体。因为是微博自己渲染的，样式与原帖完全一致，超话、粉丝可见内容也能正常显示。
-2. **自绘卡片兜底**：若官方详情页被风控拦截、页面改版或 Cookie 无法识别登录态，会自动回退到插件本地渲染的规整卡片（作者、正文、超话来源、转发内容和图片），保证不会什么都不发。
+1. **官方详情页截图（优先）**：用 Puppeteer 打开微博官方单条微博页 `m.weibo.cn/detail/{mid}`，注入已保存的登录 Cookie 后精确截取这条微博的卡片本体。因为是微博自己渲染的，样式与原帖完全一致，超话、粉丝可见内容也能正常显示。截图只保留正文、配图与底部互动数据（转发 / 评论数 / 点赞数），**不含评论正文**，也不会把评论区一起截进去。
+2. **自绘卡片兜底**：若官方详情页被风控拦截、页面改版或 Cookie 无法识别登录态，会自动回退到插件本地渲染的卡片——按微博原版还原了真实头像、认证 V / 皇冠、昵称配色、时间来源、官方表情图与原版底部图标，观感与真实页面一致，保证不会什么都不发。
+
+**截图样式（`screenshotStyle`）**：可选 `mobile`（手机客户端窄卡片，默认，宽 430）或 `desktop`（电脑网页版宽卡片，宽 900），同一套布局，可在全局或单个订阅里设置。单图保持原图宽高比完整显示并设高度上限，不会因竖图被拉得过长；多图按九宫格正方形缩略。图片优先取微博原图（`original / mw2000`），以 2 倍像素密度渲染，保证清晰度。
 
 - 需要安装并启用 `koishi-plugin-puppeteer`；未安装时会自动跳过截图，不影响文字和图片播报。
 - 官方详情页截图依赖有效的登录 Cookie：请先在登录面板扫码/短信登录（或填入有效 Cookie），否则会回退到自绘卡片。
@@ -173,7 +175,7 @@ Cookie 状态判断使用 `https://m.weibo.cn/api/config`，以 `data.login === 
 - **Cookie 与失效通知**：默认折叠，手动 Cookie、检查间隔、通知目标等。
 - **高级设置**：默认折叠，平台、机器人 ID、抓取接口、长文展开、调试日志。
 
-分组只改变展示方式，不改动配置结构，已有配置无需迁移。订阅项里的 `platform` / `selfId` / `showLink` / `sendImages` / `maxImages` / `mentionAll` / `screenshot` 是可选的覆盖项：**留空即使用全局设置**（旧版本即使留空也会被订阅项默认值盖住，导致全局设置不生效，本版本已修正）。
+分组只改变展示方式，不改动配置结构，已有配置无需迁移。订阅项里的 `platform` / `selfId` / `showLink` / `sendImages` / `maxImages` / `mentionAll` / `screenshot` / `screenshotStyle` 是可选的覆盖项：**留空即使用全局设置**（旧版本即使留空也会被订阅项默认值盖住，导致全局设置不生效，本版本已修正）。
 
 ## 配置示例
 
@@ -187,6 +189,7 @@ plugins:
     apiMode: pc
     expandLongText: true
     screenshot: false
+    screenshotStyle: mobile
     screenshotWidth: 430
     cookieCheckInterval: 30
     expiryNotify: true
@@ -221,7 +224,7 @@ plugins:
 
 | 配置项 | 说明 |
 | --- | --- |
-| `subscriptions` | 订阅列表。必填项 `uid`（微博 UID）、`channels`（**群 OpenID**，不是 QQ 群号）；可选 `name`、`keywords`、`blockwords`、`skipForward`，以及覆盖全局的 `platform` / `selfId` / `showLink` / `sendImages` / `maxImages` / `mentionAll` / `screenshot`（留空即用全局值）。 |
+| `subscriptions` | 订阅列表。必填项 `uid`（微博 UID）、`channels`（**群 OpenID**，不是 QQ 群号）；可选 `name`、`keywords`、`blockwords`、`skipForward`，以及覆盖全局的 `platform` / `selfId` / `showLink` / `sendImages` / `maxImages` / `mentionAll` / `screenshot` / `screenshotStyle`（留空即用全局值）。 |
 | `updateInterval` | 轮询间隔，单位分钟，范围 1 到 1440，默认 5。 |
 
 *推送内容*
@@ -234,6 +237,7 @@ plugins:
 | `maxImages` | 每条微博最多发送几张图片，范围 0 到 9，默认 4。 |
 | `mentionAll` | 是否 @全体成员。仅 `qqguild` 会生成真正的 @；`qq` 官方群会降级为纯文本提示。 |
 | `screenshot` | 播报时是否附加微博截图，默认关闭；需 Puppeteer。优先截取官方手机详情页，失败回退自绘卡片。 |
+| `screenshotStyle` | 截图样式：`mobile`=手机客户端版（默认，窄卡片宽 430），`desktop`=电脑网页版（宽卡片宽 900）。只显示转发/评论/点赞数量，不含评论正文。 |
 | `screenshotWidth` | 截图宽度（像素），默认 430（手机宽度），高度自适应。 |
 
 *Cookie 与失效通知*

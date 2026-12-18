@@ -15,6 +15,7 @@
 
 const path = require('node:path')
 const { Logger, Schema, h, sleep } = require('koishi')
+const { WEIBO_EMOTION_BASE, WEIBO_EMOTIONS } = require('./emotions')
 
 const name = 'weibo-qq-broadcast'
 const PKG_VERSION = require('../package.json').version
@@ -135,6 +136,9 @@ const SubscriptionSchema = Schema.object({
 
   screenshot: Schema.boolean()
     .description('覆盖全局：该订阅播报时是否附加微博截图（需 Puppeteer，优先官方详情页）。'),
+
+  screenshotStyle: Schema.union(['mobile', 'desktop'])
+    .description('覆盖全局：截图样式。mobile=手机客户端窄卡片，desktop=电脑网页版宽卡片；留空用全局设置。'),
 }).description('订阅项')
 
 // 配置分组：数据结构保持扁平（intersect 会合并各分组字段），
@@ -158,8 +162,10 @@ const ContentGroup = Schema.object({
     .description('是否 @全体成员。仅 qqguild 平台会真正 @；qq 官方群会降级为纯文本提示。'),
   screenshot: Schema.boolean().default(false)
     .description('播报时附加微博截图（需 koishi-plugin-puppeteer）：优先截取微博官方手机详情页（与原帖界面一致），失败时回退为插件自绘卡片。'),
+  screenshotStyle: Schema.union(['mobile', 'desktop']).default('mobile')
+    .description('截图样式：mobile=手机客户端版（窄卡片，头像+昵称+时间+正文+配图+底部转发/评论/点赞数）；desktop=电脑网页版（宽卡片，同款布局）。只显示转发评论点赞数量，不含评论正文。'),
   screenshotWidth: Schema.number().min(360).max(1200).default(430)
-    .description('截图宽度（像素），高度按内容自适应。官方详情页建议 430（手机宽度），越大越接近平板排版。'),
+    .description('截图宽度（像素），高度按内容自适应。手机客户端版建议 430，电脑网页版建议 900。'),
 }).description('推送内容').collapse()
 
 const CookieGroup = Schema.object({
@@ -488,7 +494,8 @@ function getImageUrls(post) {
     const ids = picIds.length ? picIds : Object.keys(picInfos)
     for (const pid of ids) {
       const info = picInfos[pid] || {}
-      const url = normalizeUrl(info?.large?.url || info?.url || info?.thumbnail)
+      // 优先原图：original/mw2000 分辨率最高，其次 large，最后退回缩略图
+      const url = normalizeUrl(info?.original?.url || info?.mw2000?.url || info?.large?.url || info?.url || info?.thumbnail)
       if (url) result.push(url)
     }
   }
@@ -500,12 +507,12 @@ function getImageUrls(post) {
       for (const pid of post.pic_ids) {
         const pic = pics.find((item) => String(item?.pid ?? item?.id) === String(pid))
           || pics[result.length]
-        const url = normalizeUrl(pic?.large?.url || pic?.url || pic?.thumbnail)
+        const url = normalizeUrl(pic?.original?.url || pic?.mw2000?.url || pic?.large?.url || pic?.url || pic?.thumbnail)
         if (url) result.push(url)
       }
     } else {
       for (const pic of pics) {
-        const url = normalizeUrl(pic?.large?.url || pic?.url || pic?.thumbnail)
+        const url = normalizeUrl(pic?.original?.url || pic?.mw2000?.url || pic?.large?.url || pic?.url || pic?.thumbnail)
         if (url) result.push(url)
       }
     }
@@ -600,54 +607,206 @@ function escapeHtml(input) {
     .replace(/'/g, '&#39;')
 }
 
-// 把正文里的纯文本换行转成 <br>；链接转成可点击锚点（截图里只是视觉呈现）
-function textToHtml(text) {
-  return escapeHtml(text)
-    .replace(/(https?:\/\/[^\s<]+)/g, '<span class="link">$1</span>')
-    .replace(/\n/g, '<br>')
+// 把正文里的 [xx] 微博表情占位符还原成微博官方表情图（与客户端原版一致）。
+// 未收录的表情名保留原文，避免吞掉用户内容。
+function formatEmotions(text) {
+  return String(text ?? '').replace(/\[([^\[\]]{1,12})\]/g, (match, name) => {
+    const emojiPath = WEIBO_EMOTIONS[`[${name}]`]
+    return emojiPath ? `<img class="emoji" src="${WEIBO_EMOTION_BASE}${emojiPath}" alt="${match}">` : match
+  })
 }
 
-function buildPostHtml(post, images) {
+// 把正文里的纯文本换行转成 <br>；链接转成可点击锚点（截图里只是视觉呈现）；
+// [xx] 表情还原为微博官方表情图。
+// 顺序：先转义 → 链接 → 换行 → 最后替换表情。若先替换表情，链接正则会把表情图 URL
+// 也套进 <span>，破坏 img 标签。
+function textToHtml(text) {
+  const linked = escapeHtml(text)
+    .replace(/(https?:\/\/[^\s<]+)/g, '<span class="link">$1</span>')
+    .replace(/\n/g, '<br>')
+  return formatEmotions(linked)
+}
+
+// 把微博时间（如 "Thu Dec 17 21:46:59 +0800 2026" / "12-17 21:46"）格式化为 "26-12-17 21:46"
+function formatPostTime(createdAt) {
+  const raw = String(createdAt || '').trim()
+  if (!raw) return ''
+  const m = raw.match(/(?:[A-Za-z]{3}\s+)?([A-Za-z]{3})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+[+-]\d{4}\s+(\d{4})/)
+  if (m) {
+    const months = { Jan: 1, Feb: 2, Mar: 3, Apr: 4, May: 5, Jun: 6, Jul: 7, Aug: 8, Sep: 9, Oct: 10, Nov: 11, Dec: 12 }
+    const mon = months[m[1]] || 1
+    return `${m[6].slice(2)}-${String(mon).padStart(2, '0')}-${String(m[2]).padStart(2, '0')} ${m[3]}:${m[4]}`
+  }
+  const short = raw.match(/(\d{2})-(\d{2})\s+(\d{2}):(\d{2})/)
+  if (short) return `${short[1]}-${short[2]} ${short[3]}:${short[4]}`
+  return raw
+}
+
+// 取转发/评论/点赞数（原始数据字段，归一化对象保留在 post.raw）
+function getInteractionCounts(post) {
+  const raw = post?.raw || post || {}
+  const num = (v) => {
+    const n = Number(v)
+    return Number.isFinite(n) && n >= 0 ? n : 0
+  }
+  const fmt = (n) => n >= 10000 ? `${(n / 10000).toFixed(1).replace(/\.0$/, '')}万` : String(n)
+  return {
+    reposts: fmt(num(raw.reposts_count ?? raw.reposts)),
+    comments: fmt(num(raw.comments_count ?? raw.comments)),
+    likes: fmt(num(raw.attitudes_count ?? raw.attitudes ?? raw.like_count)),
+  }
+}
+
+// 微博认证信息：verified_type 2/3 为机构蓝V，其余为黄V；0 为个人黄V。
+// 原版表现：黄V 昵称橙色、蓝V 昵称蓝色，头像右下角圆形 V 角标，昵称后金色皇冠（会员）。
+function getVerifiedInfo(post) {
+  const u = post?.user || post?.raw?.user || {}
+  const verified = Boolean(u.verified) || Number(u.verified_type ?? u.verifiedType ?? -1) >= 0
+  if (!verified) return { verified: false, blue: false }
+  const type = Number(u.verified_type ?? u.verifiedType ?? 0)
+  return { verified: true, blue: type === 2 || type === 3 }
+}
+
+// 微博原版认证 V 图标：圆形底 + 白色对勾。kind: 'yellow' 黄V / 'blue' 蓝V。
+function vBadgeSvg(kind, size) {
+  const color = kind === 'blue' ? '#3d8ded' : '#f5a623'
+  return `<svg class="vbadge" viewBox="0 0 24 24" width="${size}" height="${size}" aria-label="微博认证"><circle cx="12" cy="12" r="11" fill="${color}"/><path fill="#fff" d="M10.2 16.6l-3.6-3.5 1.5-1.5 2.1 2 5.1-5 1.5 1.5z"/></svg>`
+}
+
+// 微博会员皇冠图标（原版金色皇冠，昵称后）。
+function crownSvg(size) {
+  return `<svg class="crown" viewBox="0 0 24 24" width="${size}" height="${size}" aria-label="会员"><path fill="#f7b52c" d="M2 8l4.2 3.2L12 4l5.8 7.2L22 8l-1.6 10H3.6L2 8z"/><path fill="#ffd45c" d="M12 4l5.8 7.2L22 8l-1.6 10H12z"/></svg>`
+}
+
+// 构建自绘详情页卡片 HTML。style: 'mobile' 手机客户端窄卡片 / 'desktop' 电脑网页版宽卡片。
+// 只渲染正文与转发原文，绝不渲染评论列表；互动区仅显示转发/评论数/点赞数。
+function buildPostHtml(post, images, avatarDataUrl, style) {
+  const isDesktop = style === 'desktop'
   const author = escapeHtml(post.author || post.user?.screen_name || '微博用户')
   const text = textToHtml(getPostText(post))
-  const region = post.regionName ? `<div class="region"># ${escapeHtml(post.regionName)}</div>` : ''
+  const time = formatPostTime(post.createdAt || post.raw?.created_at)
+  const source = post.regionName ? escapeHtml(post.regionName) : ''
+  const metaLine = [time, source].filter(Boolean).join('  ')
+  const vi = getVerifiedInfo(post)
+  // 原版：黄V 昵称橙色 (#eb5908)、蓝V 昵称蓝色 (#3d8ded)、未认证深灰。
+  const nameColor = vi.verified ? (vi.blue ? '#3d8ded' : '#eb5908') : (isDesktop ? '#1a1a1a' : '#333')
+  // 昵称后：认证 V + 会员皇冠（认证用户才有皇冠，参考图里黄V昵称后带金色皇冠）
+  const nameBadges = vi.verified
+    ? `${vBadgeSvg(vi.blue ? 'blue' : 'yellow', 15)}${crownSvg(15)}`
+    : ''
+  const counts = getInteractionCounts(post)
+
   const retweeted = getRetweeted(post)
   let retweetHtml = ''
   if (retweeted) {
     const rtAuthor = escapeHtml(retweeted.author || retweeted.user?.screen_name || '微博用户')
     const rtText = textToHtml(getPostText(retweeted))
-    retweetHtml = `<div class="retweet"><div class="rt-author">转发 ${rtAuthor}</div><div class="body">${rtText}</div></div>`
+    retweetHtml = `<div class="retweet"><div class="rt-author">@${rtAuthor}：</div><div class="body">${rtText}</div></div>`
   }
+
   const imageHtml = images.length
-    ? `<div class="images">${images.map((src) => `<img src="${escapeHtml(src)}">`).join('')}</div>`
+    ? `<div class="images ${images.length === 1 ? 'single' : ''}">${images.map((src) => `<img src="${escapeHtml(src)}">`).join('')}</div>`
     : ''
-  const footer = `<div class="footer">微博 · ${escapeHtml(getMid(post))}</div>`
+  // 头像右下角 V 角标（参考图里黄V用户头像右下有圆形 V 标）
+  const avatarCorner = vi.verified ? `<span class="avatar-corner">${vBadgeSvg(vi.blue ? 'blue' : 'yellow', 16)}</span>` : ''
+  const avatarHtml = `<span class="avatar-wrap">${avatarDataUrl
+    ? `<img class="avatar" src="${escapeHtml(avatarDataUrl)}">`
+    : `<span class="avatar avatar-fallback">${author.slice(0, 1)}</span>`}${avatarCorner}</span>`
+
+  // 微博原版底部图标：转发=方框+向上箭头（分享），评论=对话气泡+三点，点赞=大拇指。均为灰色描边。
+  const iconShare = '<svg class="act-icon" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 6.5V4.2c0-.6.5-1.1 1.1-1.1h9.1c.6 0 1.1.5 1.1 1.1v9.1c0 .6-.5 1.1-1.1 1.1H18"/><path d="M4 10.2c0-.6.5-1.1 1.1-1.1h8.6c.6 0 1.1.5 1.1 1.1v8.6c0 .6-.5 1.1-1.1 1.1H5.1c-.6 0-1.1-.5-1.1-1.1z"/><path d="M9.5 14.5l4-4M10.4 10.6h3.1v3.1"/></svg>'
+  const iconComment = '<svg class="act-icon" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11.6c0 4.2-3.8 7.6-8.5 7.6-1 0-2-.1-2.9-.4L4.2 20.4l1.3-3.6C4.2 15.6 3.6 13.7 3.6 11.6 3.6 7.4 7.4 4 12.1 4s8.4 3.4 8.4 7.6z"/><circle cx="8.4" cy="11.6" r="1" fill="currentColor" stroke="none"/><circle cx="12.1" cy="11.6" r="1" fill="currentColor" stroke="none"/><circle cx="15.8" cy="11.6" r="1" fill="currentColor" stroke="none"/></svg>'
+  const iconLike = '<svg class="act-icon" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10.5v9H4.2c-.7 0-1.2-.5-1.2-1.2v-6.6c0-.7.5-1.2 1.2-1.2H7z"/><path d="M7 10.5l4.6-7.4c.2-.3.5-.5.9-.5.8 0 1.4.6 1.3 1.4l-.5 4.4h5c1 0 1.8.8 1.6 1.8l-1.4 7.3c-.2.9-1 1.5-1.9 1.5H7"/></svg>'
+
+  const navHtml = isDesktop
+    ? `<div class="topbar"><span class="back">‹ 返回</span><span class="title">${author}</span><span class="public">公开</span></div>`
+    : `<div class="topbar"><span class="back">‹</span><span class="title">微博正文</span><span class="dots">···</span></div>`
+
+  const w = isDesktop ? 900 : 430
+  const pad = isDesktop ? '26px 30px' : '18px 18px'
+  const avatarSize = isDesktop ? 52 : 46
+  const nameSize = isDesktop ? 18 : 16
 
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
     * { box-sizing: border-box; }
-    body { margin: 0; padding: 24px; background: #f2f3f5; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: #1a1a1a; }
-    .card { width: 100%; background: #fff; border-radius: 18px; padding: 24px 26px; box-shadow: 0 2px 12px rgba(0,0,0,0.06); }
-    .head { display: flex; align-items: center; gap: 14px; margin-bottom: 16px; }
-    .avatar { width: 48px; height: 48px; border-radius: 50%; background: linear-gradient(135deg, #ffb3c1, #ff8200); color: #fff; display: flex; align-items: center; justify-content: center; font-size: 20px; font-weight: 700; flex: none; }
-    .name { font-size: 17px; font-weight: 700; }
-    .sub { font-size: 12px; color: #939393; margin-top: 2px; }
-    .region { display: inline-block; background: #fff3e6; color: #ff8200; border-radius: 6px; padding: 3px 10px; font-size: 13px; font-weight: 600; margin-bottom: 12px; }
-    .body { font-size: 16px; line-height: 1.75; word-break: break-word; white-space: normal; }
+    body { margin: 0; padding: 0; background: ${isDesktop ? '#f2f3f5' : '#fff'}; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: #1a1a1a; }
+    .sheet { width: ${w}px; background: #fff; ${isDesktop ? 'border-radius: 16px; margin: 20px; box-shadow: 0 2px 16px rgba(0,0,0,0.06);' : ''} }
+    .topbar { display: flex; align-items: center; height: ${isDesktop ? 54 : 48}px; padding: 0 16px; border-bottom: 1px solid #f0f0f0; font-size: ${isDesktop ? 16 : 15}px; }
+    .topbar .back { min-width: 48px; color: #333; font-size: ${isDesktop ? 15 : 22}px; }
+    .topbar .title { flex: 1; text-align: center; font-weight: 500; color: #333; }
+    .topbar .dots, .topbar .public { min-width: 48px; text-align: right; color: #939393; font-size: ${isDesktop ? 13 : 20}px; }
+    .card { padding: ${pad}; }
+    .head { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+    .avatar-wrap { position: relative; width: ${avatarSize}px; height: ${avatarSize}px; flex: none; display: inline-block; }
+    .avatar { width: ${avatarSize}px; height: ${avatarSize}px; border-radius: 50%; object-fit: cover; display: block; background: linear-gradient(135deg,#ffb3c1,#ff8200); }
+    .avatar-fallback { display: flex; align-items: center; justify-content: center; color: #fff; font-size: ${avatarSize / 2}px; font-weight: 700; }
+    .avatar-corner { position: absolute; right: -2px; bottom: -2px; width: 16px; height: 16px; line-height: 0; border-radius: 50%; background: #fff; }
+    .name { font-size: ${nameSize}px; font-weight: 700; color: ${nameColor}; display: flex; align-items: center; gap: 4px; }
+    .name .vbadge, .name .crown { flex: none; vertical-align: middle; }
+    .sub { font-size: ${isDesktop ? 13 : 12}px; color: #939393; margin-top: 4px; }
+    .body { font-size: ${isDesktop ? 17 : 17}px; line-height: 1.7; word-break: break-word; white-space: normal; margin-top: 4px; }
     .link { color: #eb5908; }
-    .retweet { margin-top: 14px; background: #f7f7f7; border-radius: 10px; padding: 14px 16px; }
-    .rt-author { font-size: 14px; color: #57606a; margin-bottom: 6px; }
-    .retweet .body { font-size: 15px; }
-    .images { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 16px; }
-    .images img { width: 100%; height: 220px; object-fit: cover; border-radius: 8px; background: #eee; }
-    .footer { margin-top: 18px; padding-top: 12px; border-top: 1px solid #eee; font-size: 12px; color: #b0b0b0; }
-  </style></head><body><div class="card">
-    <div class="head"><div class="avatar">${author.slice(0, 1)}</div><div><div class="name">${author}</div><div class="sub">微博用户</div></div></div>
-    ${region}
-    <div class="body">${text}</div>
-    ${retweetHtml}
-    ${imageHtml}
-    ${footer}
+    .emoji { width: 20px; height: 20px; vertical-align: -4px; margin: 0 1px; }
+    .retweet { margin-top: 14px; background: #f7f7f7; border-radius: 8px; padding: 12px 14px; }
+    .rt-author { font-size: ${isDesktop ? 15 : 14}px; color: #eb5908; margin-bottom: 6px; }
+    .retweet .body { font-size: ${isDesktop ? 15 : 14}px; }
+    .images { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; margin-top: 14px; }
+    /* 多图：微博原版九宫格为正方形缩略（1:1 裁切），避免各图高低不齐 */
+    .images img { width: 100%; aspect-ratio: 1 / 1; object-fit: cover; border-radius: 8px; background: #f5f5f5; image-rendering: auto; }
+    /* 单图：保持原图宽高比完整显示、左对齐；高度封顶，避免长图/大屏下尺寸偏差过大 */
+    .images.single { display: flex; justify-content: flex-start; }
+    .images.single img { width: auto; max-width: 100%; height: auto; max-height: ${isDesktop ? 620 : 560}px; aspect-ratio: auto; object-fit: contain; border-radius: 8px; background: #f5f5f5; }
+    .actions { display: flex; margin-top: ${isDesktop ? 20 : 18}px; padding-top: 14px; border-top: 1px solid #f0f0f0; }
+    .actions .act { flex: 1; display: flex; align-items: center; justify-content: center; gap: 7px; color: #707070; font-size: ${isDesktop ? 15 : 14}px; }
+    .actions .act .act-icon { flex: none; }
+  </style></head><body><div class="sheet">
+    ${navHtml}
+    <div class="card">
+      <div class="head">${avatarHtml}<div><div class="name">${author}${nameBadges}</div><div class="sub">${escapeHtml(metaLine)}</div></div></div>
+      <div class="body">${text}</div>
+      ${retweetHtml}
+      ${imageHtml}
+      <div class="actions">
+        <div class="act">${iconShare}<span>转发</span></div>
+        <div class="act">${iconComment}<span>${counts.comments}</span></div>
+        <div class="act">${iconLike}<span>${counts.likes}</span></div>
+      </div>
+    </div>
   </div></body></html>`
+}
+
+// 确定截图样式：订阅项覆盖全局，默认手机客户端版。
+function getScreenshotStyle(config, sub, post) {
+  return String(sub?.screenshotStyle ?? config?.screenshotStyle ?? 'mobile') === 'desktop' ? 'desktop' : 'mobile'
+}
+
+// 下载图片并转成 dataUrl（供头像与配图复用）；失败返回 null。
+async function fetchImageDataUrl(ctx, config, state, url, maxBytes = 30 * 1024 * 1024) {
+  if (!url) return null
+  try {
+    const response = await ctx.http(url, {
+      method: 'GET',
+      responseType: 'arraybuffer',
+      headers: buildHeaders(config, state, 'https://weibo.com/'),
+      timeout: 20000,
+    })
+    const bytes = response.data
+    const length = bytes?.byteLength ?? bytes?.length ?? 0
+    if (!length || length > maxBytes) return null
+    const contentType = response.headers.get('content-type') || 'image/jpeg'
+    const mime = contentType.startsWith('image/') ? contentType.split(';')[0] : 'image/jpeg'
+    return `data:${mime};base64,${Buffer.from(bytes).toString('base64')}`
+  } catch {
+    return null
+  }
+}
+
+// 取头像地址：优先高清 avatar_hd，退回 profile_image_url（把 // 补成 https:）。
+function getAvatarUrl(post) {
+  const u = post?.user || post?.raw?.user || {}
+  const raw = String(u.avatar_hd || u.profile_image_url || u.avatar_large || '').trim()
+  if (!raw) return ''
+  return raw.startsWith('//') ? `https:${raw}` : raw
 }
 
 // 构造单条微博的移动端详情页地址。post.mid 是数字 mid，详情页同时接受数字 mid 与 base62 短码。
@@ -685,19 +844,34 @@ async function injectCookiesForMobile(page, config, state) {
 
 // 真实详情页截图：用手机视口打开 m.weibo.cn 的单条微博页，注入登录态后截主微博卡片。
 // 失败（风控 / 页面改版 / 无 Puppeteer）时返回 null，由 renderPostScreenshot 回退到自绘模板。
-async function renderDetailScreenshot(ctx, config, state, post) {
+async function renderDetailScreenshot(ctx, config, state, sub, post) {
   if (!ctx.puppeteer?.page) return null
   if (!ctx.puppeteer.browser && typeof ctx.puppeteer.start === 'function') {
     await ctx.puppeteer.start()
   }
   const url = buildDetailUrl(post)
   if (!url) return null
-  const width = Math.max(360, Math.min(Number(config.screenshotWidth || 430), 430))
+  const style = getScreenshotStyle(config, sub, post)
+  // 手机客户端版用窄视口模拟手机；电脑网页版用宽视口。
+  // 但 m.weibo.cn 详情页在宽屏下仍是移动排版，所以 desktop 的真实截图宽度受限，
+  // 真正的宽卡片外观由自绘模板保证；这里只按配置给一个更宽的视口上限。
+  const configuredWidth = Number(config.screenshotWidth || (style === 'desktop' ? 900 : 430))
+  const width = style === 'desktop'
+    ? Math.max(430, Math.min(configuredWidth, 1200))
+    : Math.max(360, Math.min(configuredWidth, 430))
   const snippet = getPostText(post).replace(/\s+/g, '').slice(0, 8)
   const page = await ctx.puppeteer.page()
   try {
     await prepareLoginPage(page)
-    try { await page.setViewport({ width, height: 900, deviceScaleFactor: 2, isMobile: true, hasTouch: true }) } catch {}
+    try {
+      await page.setViewport({
+        width,
+        height: 1000,
+        deviceScaleFactor: 2,
+        isMobile: style !== 'desktop',
+        hasTouch: style !== 'desktop',
+      })
+    } catch {}
     await injectCookiesForMobile(page, config, state)
     await page.goto(url, { waitUntil: 'networkidle2', timeout: 45000 })
     // 若手机站因域上下文未建立而未识别登录态，补注入后再试一次
@@ -723,7 +897,8 @@ async function renderDetailScreenshot(ctx, config, state, post) {
     await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {})
     await wait(500)
 
-    // 从正文文本向上找宽度接近视口的祖先，只截这条微博卡片（不含评论与推荐）
+    // 从正文文本向上找宽度接近视口的祖先，只截这条微博卡片（不含评论与推荐）。
+    // 关键：绝不使用 fullPage —— 那会把评论正文一起截进去。定位不到就返回 null 回退自绘模板。
     const clip = snippet ? await page.evaluate((s) => {
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
       let node
@@ -734,25 +909,30 @@ async function renderDetailScreenshot(ctx, config, state, post) {
         for (let i = 0; i < 9 && el; i++) {
           const box = el.getBoundingClientRect()
           const len = (el.innerText || '').length
+          const cls = String(el.className || '')
+          // 排除评论容器：一旦祖先里出现评论相关类名，停止上溯，避免把评论包进来
+          if (/comment|comments|reply|card2|cmt/i.test(cls)) break
           if (box.width >= window.innerWidth * 0.8 && len < 4000) { best = el; break }
           el = el.parentElement
         }
-        if (!best) best = node.parentElement
+        if (!best) return null
         const box = best.getBoundingClientRect()
+        if (box.width < 100 || box.height < 100) return null
         return {
           x: Math.max(0, Math.round(box.x)),
           y: Math.max(0, Math.round(box.y)),
-          width: Math.round(box.width),
+          width: Math.round(Math.min(box.width, window.innerWidth)),
           height: Math.round(box.height),
         }
       }
       return null
     }, snippet).catch(() => null) : null
 
-    const shotOptions = clip && clip.width > 100 && clip.height > 100
-      ? { type: 'png', clip }
-      : { type: 'png', fullPage: true }
-    const buffer = await page.screenshot(shotOptions)
+    if (!clip) {
+      if (config.debug) logger.warn('真实详情页未能定位到主微博卡片，回退自绘模板（避免评论入镜）')
+      return null
+    }
+    const buffer = await page.screenshot({ type: 'png', clip })
     return buffer
   } catch (error) {
     if (config.debug) logger.warn(`真实详情页截图失败，将回退模板：${error.message}`)
@@ -765,30 +945,30 @@ async function renderDetailScreenshot(ctx, config, state, post) {
 // 自绘模板兜底：微博详情页截图不可用时仍给出一张规整卡片，不至于什么都不发。
 async function renderTemplateScreenshot(ctx, config, state, sub, post) {
   if (!ctx.puppeteer?.page) return null
+  const style = getScreenshotStyle(config, sub, post)
   const maxImages = Number(sub.maxImages ?? config.maxImages ?? 4)
-  const urls = getImageUrls(post).slice(0, Math.max(0, Math.min(maxImages, 4)))
+  const urls = getImageUrls(post).slice(0, Math.max(0, Math.min(maxImages, 9)))
   const dataUrls = []
   for (const url of urls) {
-    try {
-      const response = await ctx.http(url, {
-        method: 'GET',
-        responseType: 'arraybuffer',
-        headers: buildHeaders(config, state, 'https://weibo.com/'),
-        timeout: 20000,
-      })
-      const bytes = response.data
-      const length = bytes?.byteLength ?? bytes?.length ?? 0
-      if (!length || length > 10 * 1024 * 1024) continue
-      const contentType = response.headers.get('content-type') || 'image/jpeg'
-      const mime = contentType.startsWith('image/') ? contentType.split(';')[0] : 'image/jpeg'
-      dataUrls.push(`data:${mime};base64,${Buffer.from(bytes).toString('base64')}`)
-    } catch {}
+    const dataUrl = await fetchImageDataUrl(ctx, config, state, url)
+    if (dataUrl) dataUrls.push(dataUrl)
   }
+  const avatarDataUrl = await fetchImageDataUrl(ctx, config, state, getAvatarUrl(post), 10 * 1024 * 1024)
 
   const page = await ctx.puppeteer.page()
   try {
-    await page.setViewport({ width: Number(config.screenshotWidth || 720), height: 1200, deviceScaleFactor: 1 })
-    await page.setContent(buildPostHtml(post, dataUrls), { waitUntil: 'domcontentloaded', timeout: 30000 })
+    const width = style === 'desktop'
+      ? Math.max(600, Math.min(Number(config.screenshotWidth || 900), 1200))
+      : Math.max(360, Math.min(Number(config.screenshotWidth || 430), 600))
+    // 2 倍像素密度（Retina），避免图片和文字发虚；与真实详情页截图保持一致
+    await page.setViewport({ width: width + 60, height: 1200, deviceScaleFactor: 2 })
+    await page.setContent(buildPostHtml(post, dataUrls, avatarDataUrl, style), { waitUntil: 'domcontentloaded', timeout: 30000 })
+    // 等图片加载完成，避免截到未解码的空白图
+    await page.evaluate(() => Promise.all(
+      Array.from(document.images).map((img) => img.complete ? Promise.resolve() : new Promise((r) => {
+        img.onload = img.onerror = r
+      }))
+    )).catch(() => {})
     const buffer = await page.screenshot({ type: 'png', fullPage: true })
     return buffer
   } catch (error) {
@@ -800,7 +980,8 @@ async function renderTemplateScreenshot(ctx, config, state, sub, post) {
 }
 
 async function renderPostScreenshot(ctx, config, state, sub, post) {
-  const detail = await renderDetailScreenshot(ctx, config, state, post)
+  // 优先真实详情页截图（已严格裁剪到主卡片，不含评论）；失败回退自绘详情页卡片。
+  const detail = await renderDetailScreenshot(ctx, config, state, sub, post)
   if (detail) return detail
   return renderTemplateScreenshot(ctx, config, state, sub, post)
 }
