@@ -969,6 +969,33 @@ async function renderTemplateScreenshot(ctx, config, state, sub, post) {
         img.onload = img.onerror = r
       }))
     )).catch(() => {})
+    // 精确裁剪卡片本体：fullPage 的高度不会小于视口高度（这里视口 1200），
+    // 内容较矮时底部会被截出大片空白。改为测量 .sheet 实际尺寸后按真实高度裁剪。
+    const metrics = await page.evaluate(() => {
+      const sheet = document.querySelector('.sheet')
+      if (!sheet) return null
+      const rect = sheet.getBoundingClientRect()
+      return {
+        x: Math.max(0, Math.floor(rect.x)),
+        y: Math.max(0, Math.floor(rect.y)),
+        width: Math.ceil(rect.width),
+        height: Math.ceil(rect.height),
+      }
+    }).catch(() => null)
+
+    if (metrics && metrics.width > 100 && metrics.height > 100) {
+      // 内容可能高于视口（多图/长文），先调高视口以容纳整张卡片，避免被截断
+      if (metrics.y + metrics.height > 1200) {
+        await page.setViewport({
+          width: width + 60,
+          height: Math.ceil(metrics.y + metrics.height) + 40,
+          deviceScaleFactor: 2,
+        })
+      }
+      const buffer = await page.screenshot({ type: 'png', clip: metrics, captureBeyondViewport: true })
+      return buffer
+    }
+    // 测量失败才退回整页截图
     const buffer = await page.screenshot({ type: 'png', fullPage: true })
     return buffer
   } catch (error) {
