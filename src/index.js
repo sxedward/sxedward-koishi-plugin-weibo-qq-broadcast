@@ -896,33 +896,73 @@ async function renderDetailScreenshot(ctx, config, state, sub, post) {
     await wait(800)
     await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {})
     await wait(500)
+    // 等主卡片内的配图与头像解码完成，避免截到空白图
+    await page.evaluate(() => Promise.race([
+      Promise.all(Array.from(document.images).map((img) => img.complete
+        ? Promise.resolve()
+        : new Promise((r) => { img.onload = img.onerror = r }))),
+      new Promise((r) => setTimeout(r, 4000)),
+    ])).catch(() => {})
 
-    // 从正文文本向上找宽度接近视口的祖先，只截这条微博卡片（不含评论与推荐）。
-    // 关键：绝不使用 fullPage —— 那会把评论正文一起截进去。定位不到就返回 null 回退自绘模板。
+    // 精确定位整条主微博卡片：m.weibo.cn 详情页为 div.card.m-panel.card9.f-weibo，
+    // 同时包含 header.weibo-top（头像/昵称/时间）、.weibo-text（正文）、媒体区与底部转发/评论/点赞。
+    // 注意：绝对不能只取第一个"宽度够大"的祖先 —— 那会命中 .weibo-text，只剩正文。
+    // 也不能用 fullPage —— 那会把评论正文一起截进去。定位不到就返回 null 回退自绘模板。
     const clip = snippet ? await page.evaluate((s) => {
+      const norm = (t) => (t || '').replace(/\s+/g, '')
+      const isComment = (el) => /comment|comments|reply|cmt|lite-page-list|m-avatar-box/i.test(String(el.className || ''))
+        || /comment|reply/i.test(String(el.id || ''))
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
       let node
       while ((node = walker.nextNode())) {
-        if (!(node.textContent || '').replace(/\s+/g, '').includes(s)) continue
+        if (!norm(node.textContent).includes(s)) continue
         let el = node.parentElement
-        let best = null
-        for (let i = 0; i < 9 && el; i++) {
-          const box = el.getBoundingClientRect()
-          const len = (el.innerText || '').length
+        let card = null
+        // 优先找完整主卡片（带 card 类名且含博主头部）
+        for (let i = 0; i < 12 && el && !card; i++) {
+          if (isComment(el)) break
           const cls = String(el.className || '')
-          // 排除评论容器：一旦祖先里出现评论相关类名，停止上溯，避免把评论包进来
-          if (/comment|comments|reply|card2|cmt/i.test(cls)) break
-          if (box.width >= window.innerWidth * 0.8 && len < 4000) { best = el; break }
+          if (el.classList && el.classList.contains('card')
+            && !/card2|m-avatar-box|lite-page-list/.test(cls)
+            && norm(el.innerText).includes(s)
+            && el.querySelector('.weibo-top, header')) {
+            card = el
+            break
+          }
           el = el.parentElement
         }
-        if (!best) return null
-        const box = best.getBoundingClientRect()
+        // 兜底：页面结构微调时，取同时含正文与博主头部的最近祖先
+        if (!card) {
+          el = node.parentElement
+          for (let i = 0; i < 10 && el; i++) {
+            if (isComment(el)) break
+            if (el !== document.body && el.querySelector('.weibo-top, header') && norm(el.innerText).includes(s)) {
+              card = el
+              break
+            }
+            el = el.parentElement
+          }
+        }
+        if (!card) return null
+        const box = card.getBoundingClientRect()
         if (box.width < 100 || box.height < 100) return null
+        // m.weibo.cn 详情页的转发/评论/点赞栏是主卡片的兄弟节点 .lite-page-tab，
+        // 一并纳入裁剪，但止于其后的评论正文。
+        let bottom = box.y + box.height
+        const tab = card.parentElement?.querySelector('.lite-page-tab')
+          || document.querySelector('.lite-page-tab')
+        if (tab && /lite-page-tab|weibo-bottom|card-footer/.test(String(tab.className || ''))
+          && /转发|评论|赞/.test(tab.innerText || '')) {
+          const tb = tab.getBoundingClientRect()
+          if (tb.height > 0 && tb.height < 120 && tb.y >= bottom - 20 && tb.y < bottom + 40) {
+            bottom = tb.y + tb.height
+          }
+        }
         return {
-          x: Math.max(0, Math.round(box.x)),
-          y: Math.max(0, Math.round(box.y)),
+          x: Math.max(0, Math.floor(box.x)),
+          y: Math.max(0, Math.floor(box.y)),
           width: Math.round(Math.min(box.width, window.innerWidth)),
-          height: Math.round(box.height),
+          height: Math.round(bottom - box.y),
         }
       }
       return null
